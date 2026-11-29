@@ -58,6 +58,11 @@ export function AuthProvider({ children }) {
   const syncUserProfile = useCallback(async (token, fallbackUser) => {
     if (!token) return null;
 
+    const isAdminRoute =
+      typeof window !== "undefined" &&
+      window.location.pathname.startsWith("/admin");
+    if (isAdminRoute) return null;
+
     try {
       const backendUser = await getCurrentUser(token);
       if (backendUser && (backendUser.id || backendUser.email)) {
@@ -101,8 +106,12 @@ export function AuthProvider({ children }) {
           typeof window !== "undefined" &&
           window.location.pathname.startsWith("/auth/callback");
 
-        if (isCallbackRoute) {
-          // On OAuth callback route, leave session verification to AuthCallback component
+        const isAdminRoute =
+          typeof window !== "undefined" &&
+          window.location.pathname.startsWith("/admin");
+
+        if (isCallbackRoute || isAdminRoute) {
+          // On OAuth callback route or admin routes, bypass regular-user session verification
           return;
         }
 
@@ -202,8 +211,12 @@ export function AuthProvider({ children }) {
         typeof window !== "undefined" &&
         window.location.pathname.startsWith("/auth/callback");
 
-      if (isCallbackRoute) {
-        // Do not prematurely mark authenticated or populate user while on callback route
+      const isAdminRoute =
+        typeof window !== "undefined" &&
+        window.location.pathname.startsWith("/admin");
+
+      if (isCallbackRoute || isAdminRoute) {
+        // Do not process regular-user session updates while on callback or admin routes
         return;
       }
 

@@ -253,6 +253,11 @@ export async function verifyLoginOtp(email, token) {
  * GET /api/auth/me
  */
 export async function getCurrentUser(token) {
+  // Never invoke regular-user verification endpoint when operating within the admin panel
+  if (typeof window !== "undefined" && window.location.pathname.startsWith("/admin")) {
+    return null;
+  }
+
   const accessToken = token || localStorage.getItem('supabase_token');
   if (!accessToken) return null;
 

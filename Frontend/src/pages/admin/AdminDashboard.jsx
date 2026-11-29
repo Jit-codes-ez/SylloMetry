@@ -51,7 +51,7 @@ export default function AdminDashboard() {
   const { admin } = useAdminAuth();
 
   // Upload Form State
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState('qualification_file');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -197,49 +197,81 @@ export default function AdminDashboard() {
 
     const droppedFiles = e.dataTransfer?.files;
     if (droppedFiles && droppedFiles.length > 0) {
-      validateAndSetFile(droppedFiles[0]);
+      validateAndAddFiles(Array.from(droppedFiles));
     }
   };
 
   const handleFileSelect = (e) => {
     const pickedFiles = e.target?.files;
     if (pickedFiles && pickedFiles.length > 0) {
-      validateAndSetFile(pickedFiles[0]);
+      validateAndAddFiles(Array.from(pickedFiles));
     }
   };
 
-  const validateAndSetFile = (file) => {
+  const validateAndAddFiles = (filesList) => {
     setErrorMessage(null);
     setUploadSuccessDoc(null);
 
-    // 1. Validate PDF extension and MIME type
-    const isPdfExtension = file.name.toLowerCase().endsWith('.pdf');
-    const isPdfMime = file.type === 'application/pdf' || file.type === '';
+    const maxBytes = 5 * 1024 * 1024; // 5 MB
+    const validationErrors = [];
+    const validItems = [];
+    const seenNames = new Set(selectedFiles.map((f) => f.name.toLowerCase()));
 
-    if (!isPdfExtension || !isPdfMime) {
-      setErrorMessage('Invalid file format. Only PDF documents (.pdf) are allowed.');
-      return;
+    for (const file of filesList) {
+      const fileName = file.name || 'document.pdf';
+      const fileLower = fileName.toLowerCase();
+
+      // 1. Validate PDF extension and MIME type
+      const isPdfExtension = fileLower.endsWith('.pdf');
+      const isPdfMime = file.type === 'application/pdf' || file.type === '';
+
+      if (!isPdfExtension || !isPdfMime) {
+        validationErrors.push(`"${fileName}": Unsupported format. Only PDF files (.pdf) are allowed.`);
+        continue;
+      }
+
+      // 2. Reject empty files
+      if (file.size === 0) {
+        validationErrors.push(`"${fileName}": File is empty (0 bytes).`);
+        continue;
+      }
+
+      // 3. Validate maximum file size (5 MB limit)
+      if (file.size > maxBytes) {
+        validationErrors.push(`"${fileName}" (${getReadableFileSize(file.size)}): Exceeds strict 5 MB limit.`);
+        continue;
+      }
+
+      // 4. Prevent duplicate files within the same batch / queue
+      if (seenNames.has(fileLower)) {
+        validationErrors.push(`"${fileName}": Duplicate file already in upload queue.`);
+        continue;
+      }
+
+      seenNames.add(fileLower);
+      validItems.push({
+        id: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        name: file.name,
+        size: file.size,
+        status: 'ready',
+        error: null,
+        result: null,
+      });
     }
 
-    // 2. Validate maximum file size (5 MB limit)
-    const maxBytes = 5 * 1024 * 1024;
-    if (file.size > maxBytes) {
-      setErrorMessage(`File size (${getReadableFileSize(file.size)}) exceeds the strict 5 MB limit.`);
-      return;
+    if (validationErrors.length > 0) {
+      setErrorMessage(validationErrors.join(' • '));
     }
 
-    // 3. Reject empty files
-    if (file.size === 0) {
-      setErrorMessage('The selected PDF file is empty (0 bytes).');
-      return;
+    if (validItems.length > 0) {
+      setSelectedFiles((prev) => [...prev, ...validItems]);
+      setUploadProgress(0);
     }
-
-    setSelectedFile(file);
-    setUploadProgress(0);
   };
 
   const handleClearSelection = () => {
-    setSelectedFile(null);
+    setSelectedFiles([]);
     setUploadProgress(0);
     setIsUploading(false);
     setErrorMessage(null);
@@ -247,50 +279,112 @@ export default function AdminDashboard() {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  const handleRemoveFile = (fileId) => {
+    if (isUploading) return;
+    setSelectedFiles((prev) => {
+      const updated = prev.filter((f) => f.id !== fileId);
+      if (updated.length === 0) {
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+      return updated;
+    });
+  };
+
   // ---------------------------------------------------------------------------
-  // Submit Upload to Backend Endpoint
+  // Submit Upload to Backend Endpoint (with bounded concurrency)
   // ---------------------------------------------------------------------------
   const handleUploadSubmit = async () => {
-    if (!selectedFile || isUploading) return;
+    const pendingItems = selectedFiles.filter((item) => item.status !== 'success');
+    if (pendingItems.length === 0 || isUploading) return;
 
     setIsUploading(true);
     setErrorMessage(null);
-    setUploadProgress(15);
+    setUploadProgress(10);
 
-    progressIntervalRef.current = setInterval(() => {
-      setUploadProgress((prev) => {
-        if (prev >= 90) {
-          clearInterval(progressIntervalRef.current);
-          return 90;
+    let completedCount = 0;
+    const totalToUpload = pendingItems.length;
+    const errors = [];
+    const successes = [];
+
+    // Bounded concurrency pool: at most 2 parallel uploads to Supabase
+    const concurrency = 2;
+    const queue = [...pendingItems];
+
+    const runWorker = async () => {
+      while (queue.length > 0) {
+        const item = queue.shift();
+        if (!item) break;
+
+        setSelectedFiles((prev) =>
+          prev.map((f) => (f.id === item.id ? { ...f, status: 'uploading', error: null } : f))
+        );
+
+        try {
+          const res = await uploadIndustryFile(item.file, selectedCategory);
+          successes.push({ item, res });
+          setSelectedFiles((prev) =>
+            prev.map((f) => (f.id === item.id ? { ...f, status: 'success', result: res, error: null } : f))
+          );
+        } catch (err) {
+          const errReason = err.message || 'Upload failed.';
+          errors.push(`"${item.name}": ${errReason}`);
+          setSelectedFiles((prev) =>
+            prev.map((f) => (f.id === item.id ? { ...f, status: 'error', error: errReason } : f))
+          );
+        } finally {
+          completedCount += 1;
+          const pct = Math.round((completedCount / totalToUpload) * 100);
+          setUploadProgress(pct);
         }
-        return prev + 15;
-      });
-    }, 150);
+      }
+    };
 
-    try {
-      const res = await uploadIndustryFile(selectedFile, selectedCategory);
+    const workers = Array.from({ length: Math.min(concurrency, pendingItems.length) }, () => runWorker());
+    await Promise.all(workers);
 
-      if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
-      setUploadProgress(100);
+    setIsUploading(false);
 
-      setUploadSuccessDoc({
-        document_id: res.document_id,
-        document_name: cleanFileName(res.document_name || selectedFile.name),
-        document_type: res.document_type || selectedCategory,
-        storage_path: res.storage_path,
-        size_bytes: res.file?.size_bytes || selectedFile.size,
-      });
-      setSelectedFile(null);
+    // Refresh both stored files and registered docs
+    await fetchFiles();
+    await fetchRegisteredDocs();
+
+    if (errors.length === 0 && successes.length > 0) {
+      if (successes.length === 1) {
+        const single = successes[0];
+        setUploadSuccessDoc({
+          document_id: single.res.document_id,
+          document_name: cleanFileName(single.res.document_name || single.item.name),
+          document_type: single.res.document_type || selectedCategory,
+          storage_path: single.res.storage_path,
+          size_bytes: single.res.file?.size_bytes || single.item.size,
+          message: 'uploaded successfully!',
+        });
+      } else {
+        setUploadSuccessDoc({
+          document_id: successes[0].res.document_id,
+          document_name: `${successes.length} documents`,
+          document_type: selectedCategory,
+          storage_path: successes[0].res.storage_path,
+          size_bytes: successes.reduce((acc, s) => acc + (s.res.file?.size_bytes || s.item.size), 0),
+          message: 'uploaded successfully!',
+        });
+      }
+      setSelectedFiles([]);
       if (fileInputRef.current) fileInputRef.current.value = '';
-
-      // Refresh both stored files and registered docs
-      await fetchFiles();
-      await fetchRegisteredDocs();
-    } catch (err) {
-      if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
-      setErrorMessage(err.message || 'Failed to upload document to Supabase storage.');
-    } finally {
-      setIsUploading(false);
+    } else if (errors.length > 0 && successes.length > 0) {
+      setUploadSuccessDoc({
+        document_id: successes[0].res.document_id,
+        document_name: `${successes.length} of ${totalToUpload} documents`,
+        document_type: selectedCategory,
+        storage_path: successes[0].res.storage_path,
+        size_bytes: successes.reduce((acc, s) => acc + (s.res.file?.size_bytes || s.item.size), 0),
+        message: 'uploaded successfully.',
+      });
+      setErrorMessage(`${errors.length} file(s) failed: ${errors.join(' • ')}`);
+      // Keep only failed files in selectedFiles for retry
+      setSelectedFiles((prev) => prev.filter((f) => f.status === 'error'));
+    } else if (errors.length > 0 && successes.length === 0) {
+      setErrorMessage(errors.join(' • '));
     }
   };
 
@@ -465,10 +559,11 @@ export default function AdminDashboard() {
               </div>
             </div>
 
-            {/* Hidden native input */}
+            {/* Hidden native input with multiple attribute */}
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept=".pdf,application/pdf"
               onChange={handleFileSelect}
               className="hidden"
@@ -476,7 +571,7 @@ export default function AdminDashboard() {
             />
 
             {/* Velvet DropZone */}
-            {!selectedFile ? (
+            {selectedFiles.length === 0 ? (
               <div
                 onDragOver={handleDragIn}
                 onDragEnter={handleDragIn}
@@ -499,10 +594,10 @@ export default function AdminDashboard() {
                     <span className="text-[#FFA8B8] underline underline-offset-4 hover:text-white">
                       Click to browse
                     </span>{' '}
-                    or drag and drop your PDF here
+                    or drag and drop your PDFs here
                   </p>
                   <p className="text-xs text-[#FFBAC7]/70">
-                    Supports official PDF documents up to 5 MB (application/pdf)
+                    Supports official PDF documents up to 5 MB per file (application/pdf)
                   </p>
                 </div>
 
@@ -514,103 +609,229 @@ export default function AdminDashboard() {
                 </div>
               </div>
             ) : (
-              /* Selected File Card with Progress */
+              /* Selected Files View (Single or Multiple) */
               <div className="space-y-4">
-                <div className="relative overflow-hidden rounded-2xl border border-[#850E35]/50 bg-[#18030C] p-4 sm:p-5 shadow-md">
-                  <div
-                    className="absolute inset-y-0 left-0 bg-[#850E35]/20 transition-all duration-150 ease-out pointer-events-none rounded-xl"
-                    style={{ width: `${uploadProgress}%` }}
-                  />
+                {selectedFiles.length === 1 ? (
+                  /* Single File View (Exact visual match) */
+                  <div className="relative overflow-hidden rounded-2xl border border-[#850E35]/50 bg-[#18030C] p-4 sm:p-5 shadow-md">
+                    <div
+                      className="absolute inset-y-0 left-0 bg-[#850E35]/20 transition-all duration-150 ease-out pointer-events-none rounded-xl"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
 
-                  <div className="relative flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <FileTypeBadge ext="PDF" className="shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-bold text-white truncate">
-                          {cleanFileName(selectedFile.name)}
-                        </p>
-                        <p className="text-[11px] text-[#FFBAC7]/70">
-                          {getReadableFileSize(selectedFile.size)} • Category:{' '}
-                          <span className="text-[#FFA8B8] font-semibold">
-                            {CATEGORY_LABELS[selectedCategory]}
-                          </span>
-                        </p>
+                    <div className="relative flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <FileTypeBadge ext="PDF" className="shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-bold text-white truncate" title={selectedFiles[0].name}>
+                            {cleanFileName(selectedFiles[0].name)}
+                          </p>
+                          <p className="text-[11px] text-[#FFBAC7]/70">
+                            {getReadableFileSize(selectedFiles[0].size)} • Category:{' '}
+                            <span className="text-[#FFA8B8] font-semibold">
+                              {CATEGORY_LABELS[selectedCategory]}
+                            </span>
+                          </p>
+                          {selectedFiles[0].status === 'error' && selectedFiles[0].error && (
+                            <p className="text-[10px] text-rose-300 font-mono mt-0.5 truncate" title={selectedFiles[0].error}>
+                              {selectedFiles[0].error}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        {isUploading ? (
+                          <div className="flex items-center gap-2 text-xs font-semibold text-[#FFA8B8]">
+                            <Loader2 size={14} className="animate-spin text-[#E36A6A]" />
+                            <span>{uploadProgress}%</span>
+                          </div>
+                        ) : selectedFiles[0].status === 'success' ? (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 text-xs font-bold">
+                            <CheckCircle2 size={13} className="text-emerald-400" />
+                            <span>Uploaded</span>
+                          </div>
+                        ) : selectedFiles[0].status === 'error' ? (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-950/60 text-rose-300 border border-rose-500/40 text-xs font-bold">
+                            <AlertCircle size={13} className="text-rose-400" />
+                            <span>Failed</span>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 text-xs font-bold">
+                            <CheckCircle2 size={13} className="text-emerald-400" />
+                            <span>Ready</span>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFile(selectedFiles[0].id)}
+                          disabled={isUploading}
+                          className="rounded-lg p-1.5 text-[#FFBAC7]/60 hover:bg-[#36081B] hover:text-rose-300 transition-colors cursor-pointer disabled:opacity-50"
+                          title="Remove selected file"
+                        >
+                          <Trash2 size={16} />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
-                      {isUploading ? (
-                        <div className="flex items-center gap-2 text-xs font-semibold text-[#FFA8B8]">
-                          <Loader2 size={14} className="animate-spin text-[#E36A6A]" />
+                    {isUploading && (
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#100108]">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-[#850E35] via-[#C73659] to-[#E36A6A] transition-all duration-150 ease-out"
+                          style={{ width: `${uploadProgress}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  /* Multiple Files View */
+                  <div className="space-y-3">
+                    {isUploading && (
+                      <div className="relative overflow-hidden rounded-2xl border border-[#850E35]/50 bg-[#18030C] p-3 sm:p-4 shadow-md">
+                        <div className="flex items-center justify-between text-xs font-semibold text-[#FFA8B8] mb-2">
+                          <span className="flex items-center gap-2">
+                            <Loader2 size={14} className="animate-spin text-[#E36A6A]" />
+                            <span>Uploading documents to Supabase Storage...</span>
+                          </span>
                           <span>{uploadProgress}%</span>
                         </div>
-                      ) : (
-                        <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 text-xs font-bold">
-                          <CheckCircle2 size={13} className="text-emerald-400" />
-                          <span>Ready</span>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#100108]">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-[#850E35] via-[#C73659] to-[#E36A6A] transition-all duration-150 ease-out"
+                            style={{ width: `${uploadProgress}%` }}
+                          />
                         </div>
-                      )}
+                      </div>
+                    )}
 
-                      <button
-                        type="button"
-                        onClick={handleClearSelection}
-                        disabled={isUploading}
-                        className="rounded-lg p-1.5 text-[#FFBAC7]/60 hover:bg-[#36081B] hover:text-rose-300 transition-colors cursor-pointer disabled:opacity-50"
-                        title="Remove selected file"
-                      >
-                        <Trash2 size={16} />
-                      </button>
+                    <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
+                      {selectedFiles.map((item) => (
+                        <div
+                          key={item.id}
+                          className="relative overflow-hidden rounded-2xl border border-[#850E35]/50 bg-[#18030C] p-3.5 sm:p-4 shadow-md transition-colors"
+                        >
+                          <div className="relative flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <FileTypeBadge ext="PDF" className="shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-xs sm:text-sm font-bold text-white truncate" title={item.name}>
+                                  {cleanFileName(item.name)}
+                                </p>
+                                <p className="text-[11px] text-[#FFBAC7]/70">
+                                  {getReadableFileSize(item.size)} • Category:{' '}
+                                  <span className="text-[#FFA8B8] font-semibold">
+                                    {CATEGORY_LABELS[selectedCategory]}
+                                  </span>
+                                </p>
+                                {item.status === 'error' && item.error && (
+                                  <p className="text-[10px] text-rose-300 font-mono mt-0.5 truncate" title={item.error}>
+                                    {item.error}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              {item.status === 'uploading' && (
+                                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FFA8B8]">
+                                  <Loader2 size={13} className="animate-spin text-[#E36A6A]" />
+                                  <span className="hidden sm:inline">Uploading</span>
+                                </div>
+                              )}
+                              {item.status === 'ready' && (
+                                <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 text-xs font-bold">
+                                  <CheckCircle2 size={13} className="text-emerald-400" />
+                                  <span>Ready</span>
+                                </div>
+                              )}
+                              {item.status === 'success' && (
+                                <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-950/60 text-emerald-300 border border-emerald-500/40 text-xs font-bold">
+                                  <CheckCircle2 size={13} className="text-emerald-400" />
+                                  <span>Uploaded</span>
+                                </div>
+                              )}
+                              {item.status === 'error' && (
+                                <div className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-950/60 text-rose-300 border border-rose-500/40 text-xs font-bold">
+                                  <AlertCircle size={13} className="text-rose-400" />
+                                  <span>Failed</span>
+                                </div>
+                              )}
+
+                              {!isUploading && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveFile(item.id)}
+                                  className="rounded-lg p-1.5 text-[#FFBAC7]/60 hover:bg-[#36081B] hover:text-rose-300 transition-colors cursor-pointer"
+                                  title={`Remove ${item.name}`}
+                                >
+                                  <Trash2 size={16} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
+                )}
 
-                  {isUploading && (
-                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#100108]">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-[#850E35] via-[#C73659] to-[#E36A6A] transition-all duration-150 ease-out"
-                        style={{ width: `${uploadProgress}%` }}
-                      />
+                {/* Card Action & Summary Footer */}
+                {(() => {
+                  const pendingItems = selectedFiles.filter((f) => f.status !== 'success');
+                  const failedItems = selectedFiles.filter((f) => f.status === 'error');
+                  const totalPendingBytes = pendingItems.reduce((acc, f) => acc + f.size, 0);
+
+                  return (
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-[#850E35]/30 animate-in fade-in duration-200">
+                      <div className="flex items-center gap-2 text-xs text-[#FFBAC7]">
+                        <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>
+                          Ready to store{' '}
+                          {pendingItems.length > 1 ? `${pendingItems.length} documents` : selectedFiles.length === 1 ? `in ${selectedCategory}` : `${pendingItems.length} document`}{' '}
+                          in {CATEGORY_LABELS[selectedCategory]} ({getReadableFileSize(totalPendingBytes)})
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2.5">
+                        <Button2
+                          variant="secondary"
+                          onClick={handleClearSelection}
+                          disabled={isUploading}
+                          className="px-4 py-2 text-xs font-semibold text-[#FFBAC7] hover:text-white bg-[#18030C] hover:bg-[#2C0615] border border-[#850E35]/40 rounded-xl"
+                        >
+                          <span>Cancel</span>
+                        </Button2>
+
+                        <button
+                          type="button"
+                          onClick={handleUploadSubmit}
+                          disabled={isUploading || pendingItems.length === 0}
+                          className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#850E35] via-[#A81546] to-[#850E35] hover:brightness-110 px-6 py-2.5 text-xs sm:text-sm font-bold text-white shadow-lg shadow-[#850E35]/30 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
+                        >
+                          {isUploading ? (
+                            <>
+                              <Loader2 size={15} className="animate-spin text-white" />
+                              <span>Uploading to Storage...</span>
+                            </>
+                          ) : failedItems.length > 0 ? (
+                            <>
+                              <UploadCloud size={15} />
+                              <span>Retry Failed ({failedItems.length})</span>
+                            </>
+                          ) : (
+                            <>
+                              <UploadCloud size={15} />
+                              <span>
+                                Upload & Store in Bucket {selectedFiles.length > 1 ? `(${selectedFiles.length})` : ''}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  )}
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-[#850E35]/30 animate-in fade-in duration-200">
-                  <div className="flex items-center gap-2 text-xs text-[#FFBAC7]">
-                    <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                    <span>
-                      Ready to store in {selectedCategory} ({getReadableFileSize(selectedFile.size)})
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2.5">
-                    <Button2
-                      variant="secondary"
-                      onClick={handleClearSelection}
-                      disabled={isUploading}
-                      className="px-4 py-2 text-xs font-semibold text-[#FFBAC7] hover:text-white bg-[#18030C] hover:bg-[#2C0615] border border-[#850E35]/40 rounded-xl"
-                    >
-                      <span>Cancel</span>
-                    </Button2>
-
-                    <button
-                      type="button"
-                      onClick={handleUploadSubmit}
-                      disabled={isUploading}
-                      className="flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#850E35] via-[#A81546] to-[#850E35] hover:brightness-110 px-6 py-2.5 text-xs sm:text-sm font-bold text-white shadow-lg shadow-[#850E35]/30 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
-                    >
-                      {isUploading ? (
-                        <>
-                          <Loader2 size={15} className="animate-spin text-white" />
-                          <span>Uploading to Storage...</span>
-                        </>
-                      ) : (
-                        <>
-                          <UploadCloud size={15} />
-                          <span>Upload & Store in Bucket</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
+                  );
+                })()}
               </div>
             )}
           </div>

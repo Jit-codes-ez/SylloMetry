@@ -1,4 +1,5 @@
 /**
+ * File Name - AdminAuth.js
  * SylloMetry Administration Authentication & Document Management Client
  * Connects frontend Admin Portal to FastAPI backend (/api/admin)
  */
@@ -288,6 +289,41 @@ export async function uploadIndustryFile(file, category) {
 
   if (!response.ok) {
     const errorMsg = data.detail || data.message || 'Failed to upload industry file.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 10B. Batch upload multiple industry PDF documents to Supabase Storage.
+ * POST /api/admin/industry-files/batch
+ */
+export async function uploadIndustryFilesBatch(files, category) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const formData = new FormData();
+  for (const file of files) {
+    formData.append('files', file);
+  }
+  formData.append('category', category);
+
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetch(`${API_BASE}/api/admin/industry-files/batch`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to upload industry files batch.';
     const err = new Error(errorMsg);
     err.status = response.status;
     throw err;

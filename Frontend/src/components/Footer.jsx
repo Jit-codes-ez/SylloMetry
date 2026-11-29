@@ -97,7 +97,7 @@ export default function Footer() {
               </a>
 
               <a
-                href="mailto:jithazraedu@gmail.com"
+                href="mailto:syllometry@gmail.com"
                 aria-label="Contact SylloMetry via Email"
                 className="flex items-center justify-center w-9 h-9 rounded-xl border border-[#850E35]/20 bg-white/70 text-[#850E35] shadow-xs transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] hover:shadow-md hover:scale-105 active:scale-95"
               >

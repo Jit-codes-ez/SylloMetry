@@ -34,6 +34,29 @@ class IndustryFileUploadResponse(BaseModel):
     file: Optional[IndustryFileItem] = Field(default=None, description="Metadata of stored file")
 
 
+class IndustryBatchUploadItemResult(BaseModel):
+    """Result of an individual file upload within a batch upload request."""
+    success: bool
+    filename: str
+    document_id: Optional[int] = Field(default=None, description="Generated database document_id if successful")
+    document_name: Optional[str] = Field(default=None, description="Original filename")
+    document_type: Optional[str] = Field(default=None, description="Category")
+    storage_path: Optional[str] = Field(default=None, description="Storage path in bucket")
+    size_bytes: Optional[int] = Field(default=None, description="Uploaded file size in bytes")
+    error: Optional[str] = Field(default=None, description="Error reason if this file failed")
+    file: Optional[IndustryFileItem] = Field(default=None, description="Metadata of stored file")
+
+
+class IndustryBatchUploadResponse(BaseModel):
+    """Response returned after processing a batch of industry PDF document uploads."""
+    success: bool = True
+    message: str = "Batch upload completed."
+    total_files: int = Field(default=0, description="Total files in the batch")
+    successful_count: int = Field(default=0, description="Count of successfully uploaded files")
+    failed_count: int = Field(default=0, description="Count of failed files")
+    results: List[IndustryBatchUploadItemResult] = Field(default_factory=list, description="Per-file upload results")
+
+
 class IndustryFileListResponse(BaseModel):
     """Paginated list of stored industry documents."""
     success: bool = True

@@ -1,6 +1,6 @@
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 
 from app.core.security import get_current_admin
@@ -22,6 +22,8 @@ from app.schemas.admin import (
     SafeAdmin,
 )
 from app.schemas.industry_files import (
+    IndustryBatchUploadItemResult,
+    IndustryBatchUploadResponse,
     IndustryFileDeleteResponse,
     IndustryFileDownloadResponse,
     IndustryFileListResponse,
@@ -277,31 +279,68 @@ async def change_admin_password(
 
 
 # ==============================================================================
-# Endpoint 10: Upload Industry PDF Document to Supabase Storage & Register Document
+# Endpoint 10: Upload Industry PDF Document(s) to Supabase Storage & Register Document
 # POST /api/admin/industry-files & POST /api/admin/industry-documents/upload
 # ==============================================================================
 @router.post(
     "/industry-files",
-    response_model=IndustryFileUploadResponse,
+    response_model=Union[IndustryFileUploadResponse, IndustryBatchUploadResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Upload & Register Industry PDF Document",
-    description="Stores original industry dataset PDF in private Supabase Storage bucket and automatically registers it in industry_documents.",
+    summary="Upload & Register Industry PDF Document(s)",
+    description="Stores original industry dataset PDF(s) in private Supabase Storage bucket and automatically registers in industry_documents.",
 )
 @router.post(
     "/industry-documents/upload",
-    response_model=IndustryFileUploadResponse,
+    response_model=Union[IndustryFileUploadResponse, IndustryBatchUploadResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Upload & Register Industry PDF Document (Direct)",
-    description="Stores original industry dataset PDF in private Supabase Storage bucket and automatically registers it in industry_documents.",
+    summary="Upload & Register Industry PDF Document(s) (Direct)",
+    description="Stores original industry dataset PDF(s) in private Supabase Storage bucket and automatically registers in industry_documents.",
 )
 async def upload_industry_file(
-    file: UploadFile = File(..., description="PDF document (max 5 MB)"),
+    file: Optional[UploadFile] = File(None, description="Single PDF document (max 5 MB)"),
+    files: Optional[List[UploadFile]] = File(None, description="Multiple PDF documents (max 5 MB each)"),
     category: str = Form(..., description="Document category: qualification_file or job_description"),
     current_admin: SafeAdmin = Depends(get_current_admin),
     storage_service: IndustryStorageService = Depends(get_industry_storage_service),
-) -> IndustryFileUploadResponse:
+):
+    if files and len(files) > 1:
+        return await storage_service.upload_industry_files_batch(
+            files=files,
+            category=category,
+            current_admin=current_admin,
+        )
+    target_file = file or (files[0] if files else None)
+    if not target_file:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No file provided in upload request.",
+        )
     return await storage_service.upload_industry_file(
-        file=file,
+        file=target_file,
+        category=category,
+        current_admin=current_admin,
+    )
+
+
+# ==============================================================================
+# Endpoint 10B: Batch Upload Industry PDF Documents
+# POST /api/admin/industry-files/batch
+# ==============================================================================
+@router.post(
+    "/industry-files/batch",
+    response_model=IndustryBatchUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Batch Upload & Register Industry PDF Documents",
+    description="Stores multiple original industry dataset PDFs in private Supabase Storage bucket with bounded concurrency and registers them.",
+)
+async def upload_industry_files_batch_endpoint(
+    files: List[UploadFile] = File(..., description="Multiple PDF documents (max 5 MB each)"),
+    category: str = Form(..., description="Document category: qualification_file or job_description"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    storage_service: IndustryStorageService = Depends(get_industry_storage_service),
+) -> IndustryBatchUploadResponse:
+    return await storage_service.upload_industry_files_batch(
+        files=files,
         category=category,
         current_admin=current_admin,
     )

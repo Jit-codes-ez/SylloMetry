@@ -1,4 +1,5 @@
 /**
+ * File Name - Auth.js
  * SylloMetry Authentication API Client
  * Connects frontend to the FastAPI backend (/api/auth)
  */

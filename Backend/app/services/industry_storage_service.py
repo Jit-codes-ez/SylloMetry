@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 import uuid
@@ -11,6 +12,8 @@ from app.core.supabase import get_supabase_admin_client
 from app.schemas.admin import SafeAdmin
 from app.schemas.industry_files import (
     ALLOWED_INDUSTRY_CATEGORIES,
+    IndustryBatchUploadItemResult,
+    IndustryBatchUploadResponse,
     IndustryFileDeleteResponse,
     IndustryFileDownloadResponse,
     IndustryFileItem,
@@ -131,20 +134,20 @@ class IndustryStorageService:
 
         return category, filename
 
-    async def upload_industry_file(
+    async def upload_single_pdf(
         self,
-        file: UploadFile,
+        file_bytes: bytes,
+        raw_filename: str,
+        content_type: str,
         category: str,
         current_admin: SafeAdmin,
     ) -> IndustryFileUploadResponse:
         """
-        Uploads an industry PDF to Supabase Storage with strict validations:
-        - Category must belong to the allowlist
-        - Extension is .pdf
-        - MIME type is application/pdf
-        - File size <= 5 MB
-        - Non-empty and starts with %PDF- magic signature
-        - Upload with upsert=False and unique UUID prefix
+        Validates, uploads, and registers a single industry PDF document.
+        - Strict validation: category, .pdf extension, MIME type, size <= 5 MB, %PDF- magic signature.
+        - Uploads to private Supabase Storage bucket with unique collision-resistant path and overwrite disabled.
+        - Transactionally registers in public.industry_documents.
+        - Rolls back and deletes storage object if database insertion fails (orphaned object cleanup).
         """
         # 1. Category validation
         category = category.strip().lower() if category else ""
@@ -155,52 +158,52 @@ class IndustryStorageService:
             )
 
         # 2. Extension validation
-        raw_filename = (file.filename or "uploaded_document.pdf").strip()
-        if not raw_filename.lower().endswith(".pdf"):
+        clean_name = (raw_filename or "uploaded_document.pdf").strip()
+        if not clean_name.lower().endswith(".pdf"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid file format. Only PDF files (.pdf) are allowed.",
+                detail=f"Invalid file format for '{clean_name}'. Only PDF files (.pdf) are allowed.",
             )
 
-        # Normalize original filename to strip any duplicate .pdf extensions (e.g. file.pdf.pdf -> file.pdf)
-        clean_base = Path(raw_filename).name
+        # Normalize original filename to strip any duplicate .pdf extensions
+        clean_base = Path(clean_name).name
         clean_stem = re.sub(r"(?i)(\.pdf)+$", "", clean_base).strip()
         if not clean_stem:
             clean_stem = "uploaded_document"
         original_filename = f"{clean_stem}.pdf"
 
         # 3. MIME type validation
-        content_type = (file.content_type or "").strip().lower()
-        if content_type != "application/pdf":
+        norm_content_type = (content_type or "").strip().lower()
+        if norm_content_type and norm_content_type not in ("application/pdf", "application/x-pdf", "binary/octet-stream"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid file MIME type '{content_type}'. Expected 'application/pdf'.",
+                detail=f"Invalid MIME type '{norm_content_type}' for '{original_filename}'. Expected 'application/pdf'.",
             )
 
-        # 4. Read content & validate size
-        file_bytes = await file.read()
+        # 4. Read content & validate size (5 MB limit)
         file_size = len(file_bytes)
 
         if file_size == 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="The uploaded PDF file is empty (0 bytes).",
+                detail=f"The uploaded file '{original_filename}' is empty (0 bytes).",
             )
 
         if file_size > MAX_FILE_SIZE_BYTES:
+            size_mb = file_size / (1024 * 1024)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File size ({file_size / (1024*1024):.2f} MB) exceeds maximum allowed limit of 5 MB.",
+                detail=f"File '{original_filename}' size ({size_mb:.2f} MB) exceeds maximum allowed limit of 5 MB.",
             )
 
         # 5. Magic signature validation
         if not file_bytes.startswith(PDF_MAGIC_NUMBER):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid PDF content. The file does not start with the '%PDF-' magic header.",
+                detail=f"Invalid PDF content for '{original_filename}'. The file does not start with the '%PDF-' magic header.",
             )
 
-        # 6. Sanitize filename & generate unique object path
+        # 6. Sanitize filename & generate unique collision-resistant object path
         sanitized_display_name = self.sanitize_filename(original_filename)
         unique_id = uuid.uuid4().hex
         object_filename = f"{unique_id}_{sanitized_display_name}"
@@ -220,16 +223,16 @@ class IndustryStorageService:
             if "Duplicate" in err_str or "already exists" in err_str:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail="A file with this identifier already exists in storage.",
+                    detail=f"A file with path '{storage_path}' already exists in storage.",
                 )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to upload document to storage: {err_str}",
+                detail=f"Failed to upload document '{original_filename}' to storage: {err_str}",
             )
 
         now_iso = datetime.utcnow().isoformat() + "Z"
 
-        # Structured audit log: admin identifier, action, storage path, timestamp
+        # Structured audit log
         logger.info(
             "AUDIT: Admin id=%s email=%s action=upload path=%s size=%d timestamp=%s",
             current_admin.id,
@@ -251,7 +254,6 @@ class IndustryStorageService:
         # 8. Automatic Registration in public.industry_documents
         admin_client = get_supabase_admin_client()
         if not admin_client:
-            # Storage upload succeeded, but database client is unavailable. Clean up storage object.
             try:
                 storage.remove([storage_path])
                 logger.info("Cleaned up storage object '%s' because database client was unavailable.", storage_path)
@@ -322,6 +324,146 @@ class IndustryStorageService:
             document_type=category,
             storage_path=storage_path,
             file=item,
+        )
+
+    async def upload_industry_file(
+        self,
+        file: UploadFile,
+        category: str,
+        current_admin: SafeAdmin,
+    ) -> IndustryFileUploadResponse:
+        """
+        Uploads a single industry PDF to Supabase Storage and registers it in industry_documents.
+        Preserves backward compatibility for single-file upload workflows.
+        """
+        file_bytes = await file.read()
+        return await self.upload_single_pdf(
+            file_bytes=file_bytes,
+            raw_filename=file.filename or "uploaded_document.pdf",
+            content_type=file.content_type or "application/pdf",
+            category=category,
+            current_admin=current_admin,
+        )
+
+    async def upload_industry_files_batch(
+        self,
+        files: List[UploadFile],
+        category: str,
+        current_admin: SafeAdmin,
+    ) -> IndustryBatchUploadResponse:
+        """
+        Uploads multiple industry PDF files to Supabase Storage with bounded concurrency.
+        - Validates every file independently (size <= 5 MB, .pdf, %PDF- magic signature).
+        - Prevents duplicate files within the same batch.
+        - One file's failure does not discard or abort other valid files.
+        - Manages bounded concurrency (max 3 parallel uploads).
+        - Returns structured per-file results identifying successes and failures.
+        """
+        # Validate category first
+        category_clean = category.strip().lower() if category else ""
+        if category_clean not in ALLOWED_INDUSTRY_CATEGORIES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid category '{category}'. Must be one of: {', '.join(ALLOWED_INDUSTRY_CATEGORIES)}.",
+            )
+
+        if not files:
+            return IndustryBatchUploadResponse(
+                success=True,
+                message="No files provided in batch upload.",
+                total_files=0,
+                successful_count=0,
+                failed_count=0,
+                results=[],
+            )
+
+        # 1. Read all file payloads and detect duplicate files within the batch
+        file_payloads = []
+        seen_filenames = set()
+        duplicate_flags = []
+
+        for f in files:
+            f_name = (f.filename or "uploaded_document.pdf").strip()
+            f_bytes = await f.read()
+            f_type = f.content_type or "application/pdf"
+
+            norm_name = f_name.lower()
+            if norm_name in seen_filenames:
+                duplicate_flags.append(True)
+            else:
+                seen_filenames.add(norm_name)
+                duplicate_flags.append(False)
+
+            file_payloads.append((f_bytes, f_name, f_type))
+
+        # 2. Process uploads with bounded concurrency (3 concurrent uploads max)
+        semaphore = asyncio.Semaphore(3)
+
+        async def _upload_task(f_bytes: bytes, f_name: str, f_type: str, is_dup: bool) -> IndustryBatchUploadItemResult:
+            if is_dup:
+                return IndustryBatchUploadItemResult(
+                    success=False,
+                    filename=f_name,
+                    error=f"Duplicate file '{f_name}' rejected within the same upload batch.",
+                )
+
+            async with semaphore:
+                try:
+                    res = await self.upload_single_pdf(
+                        file_bytes=f_bytes,
+                        raw_filename=f_name,
+                        content_type=f_type,
+                        category=category_clean,
+                        current_admin=current_admin,
+                    )
+                    return IndustryBatchUploadItemResult(
+                        success=True,
+                        filename=f_name,
+                        document_id=res.document_id,
+                        document_name=res.document_name,
+                        document_type=res.document_type,
+                        storage_path=res.storage_path,
+                        size_bytes=res.file.size_bytes if res.file else len(f_bytes),
+                        file=res.file,
+                    )
+                except HTTPException as he:
+                    return IndustryBatchUploadItemResult(
+                        success=False,
+                        filename=f_name,
+                        error=he.detail,
+                    )
+                except Exception as exc:
+                    logger.exception("Unexpected error uploading batch file '%s': %s", f_name, str(exc))
+                    return IndustryBatchUploadItemResult(
+                        success=False,
+                        filename=f_name,
+                        error=str(exc),
+                    )
+
+        tasks = [
+            _upload_task(payload[0], payload[1], payload[2], duplicate_flags[i])
+            for i, payload in enumerate(file_payloads)
+        ]
+
+        results = await asyncio.gather(*tasks)
+
+        successful_count = sum(1 for r in results if r.success)
+        failed_count = sum(1 for r in results if not r.success)
+        all_success = failed_count == 0
+
+        summary_msg = (
+            f"Successfully uploaded all {successful_count} documents."
+            if all_success
+            else f"Uploaded {successful_count} of {len(results)} documents ({failed_count} failed)."
+        )
+
+        return IndustryBatchUploadResponse(
+            success=all_success,
+            message=summary_msg,
+            total_files=len(results),
+            successful_count=successful_count,
+            failed_count=failed_count,
+            results=list(results),
         )
 
     def list_industry_files(

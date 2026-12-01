@@ -18,7 +18,7 @@ from app.services.occupation_extraction_service import extract_occupations_from_
 
 logger = logging.getLogger("app.services.pdf_extraction")
 
-MAX_ALLOWED_PAGES = 60
+MAX_ALLOWED_PAGES = 80
 LOW_TEXT_THRESHOLD_CHARS = 200
 MAX_HEADER_LINE_LENGTH = 100
 
@@ -37,7 +37,7 @@ def extract_pages(document_id: int) -> List[Dict[str, Any]]:
     """
     Core reusable extraction function for industry documents:
     - Retrieves PDF binary from Supabase Storage for given document_id
-    - Enforces max 60-page threshold (rejects with 400)
+    - Enforces max 80-page threshold (rejects with 400)
     - Removes repeated header/footer lines appearing on >= 50% of pages
     - Collapses inner whitespace within lines while preserving line breaks
     - Returns structured list of pages:
@@ -90,42 +90,45 @@ def extract_pages(document_id: int) -> List[Dict[str, Any]]:
             detail=f"Failed to parse PDF document: {str(e)}",
         )
 
-    total_pages = len(doc)
+    try:
+        total_pages = len(doc)
 
-    # 4. Enforce page limit (< 60 pages)
-    if total_pages > MAX_ALLOWED_PAGES:
-        logger.warning(
-            "Rejected document %d (%s) exceeding %d pages: found %d pages",
-            document_id,
-            storage_path,
-            MAX_ALLOWED_PAGES,
-            total_pages,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Document exceeds the {MAX_ALLOWED_PAGES}-page limit (found {total_pages} pages). Processing high-page documents is not supported.",
-        )
+        # 4. Enforce page limit (<= 80 pages)
+        if total_pages > MAX_ALLOWED_PAGES:
+            logger.warning(
+                "Rejected document %d (%s) exceeding %d pages: found %d pages",
+                document_id,
+                storage_path,
+                MAX_ALLOWED_PAGES,
+                total_pages,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Document exceeds the {MAX_ALLOWED_PAGES}-page limit (found {total_pages} pages). Processing high-page documents is not supported.",
+            )
 
-    # 5. First pass: Collect raw lines per page & count repeating header/footer patterns
-    raw_pages_lines: List[List[str]] = []
-    pattern_page_counts: Counter[str] = Counter()
+        # 5. First pass: Collect raw lines per page & count repeating header/footer patterns
+        raw_pages_lines: List[List[str]] = []
+        pattern_page_counts: Counter[str] = Counter()
 
-    for page_idx in range(total_pages):
-        page = doc[page_idx]
-        raw_text = page.get_text("text") or ""
-        lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
-        raw_pages_lines.append(lines)
+        for page_idx in range(total_pages):
+            page = doc[page_idx]
+            raw_text = page.get_text("text") or ""
+            lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+            raw_pages_lines.append(lines)
 
-        # Count unique normalized short line patterns on this page
-        page_patterns = set()
-        for line in lines:
-            if len(line) <= MAX_HEADER_LINE_LENGTH:
-                norm = normalize_line_digits(line)
-                if norm:
-                    page_patterns.add(norm)
+            # Count unique normalized short line patterns on this page
+            page_patterns = set()
+            for line in lines:
+                if len(line) <= MAX_HEADER_LINE_LENGTH:
+                    norm = normalize_line_digits(line)
+                    if norm:
+                        page_patterns.add(norm)
 
-        for p in page_patterns:
-            pattern_page_counts[p] += 1
+            for p in page_patterns:
+                pattern_page_counts[p] += 1
+    finally:
+        doc.close()
 
     # Drop short lines that repeat on at least half of the pages (for docs with >= 2 pages)
     min_repeats_to_drop = max(2, (total_pages + 1) // 2) if total_pages >= 2 else 999999

@@ -466,16 +466,97 @@ class IndustryStorageService:
             results=list(results),
         )
 
+    # Batch size per Supabase Storage list API call (matches storage3 default page size)
+    STORAGE_LIST_BATCH_SIZE = 100
+
+    def list_category_objects(self, storage, prefix: str) -> List[dict]:
+        """
+        Retrieves all raw object metadata entries under a storage prefix by
+        automatically paginating through Supabase Storage using limit/offset
+        until all pages are exhausted. Raises HTTPException if any page request fails.
+        """
+        collected: List[dict] = []
+        seen_keys: set[str] = set()
+        page_offset = 0
+
+        while True:
+            try:
+                raw_items = storage.list(
+                    prefix,
+                    options={
+                        "limit": self.STORAGE_LIST_BATCH_SIZE,
+                        "offset": page_offset,
+                        "sortBy": {"column": "name", "order": "asc"},
+                    },
+                )
+            except Exception as e:
+                logger.error(
+                    "Supabase storage list error for category '%s' at offset %d: %s",
+                    prefix,
+                    page_offset,
+                    str(e),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to list files from storage for category '{prefix}': {str(e)}",
+                )
+
+            if raw_items is None:
+                raw_items = []
+            if not isinstance(raw_items, list):
+                logger.error(
+                    "Unexpected Supabase storage list response type (%s) for category '%s' at offset %d.",
+                    type(raw_items).__name__,
+                    prefix,
+                    page_offset,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Unexpected storage listing response for category '{prefix}'.",
+                )
+
+            if len(raw_items) == 0:
+                break
+
+            new_items_in_page = 0
+            for raw in raw_items:
+                if not isinstance(raw, dict):
+                    continue
+                item_key = str(raw.get("name") or raw.get("id") or "")
+                if item_key and item_key in seen_keys:
+                    continue
+                if item_key:
+                    seen_keys.add(item_key)
+                collected.append(raw)
+                new_items_in_page += 1
+
+            # Prevent infinite pagination loops if storage backend ignores offset
+            if new_items_in_page == 0:
+                logger.warning(
+                    "Pagination stopped for category '%s' at offset %d: page returned no unseen objects.",
+                    prefix,
+                    page_offset,
+                )
+                break
+
+            if len(raw_items) < self.STORAGE_LIST_BATCH_SIZE:
+                break
+
+            page_offset += len(raw_items)
+
+        return collected
+
     def list_industry_files(
         self,
         category: Optional[str] = None,
-        limit: int = 20,
+        limit: Optional[int] = None,
         offset: int = 0,
     ) -> IndustryFileListResponse:
         """
-        Lists stored industry files, optionally filtered by category, sorted newest-first.
-        Since Supabase Storage returns folders and files separately, lists each category prefix.
-        Calculates total count and total size across all matching files.
+        Lists all stored industry files, optionally filtered by category, sorted newest-first.
+        Automatically paginates each category folder in Supabase Storage so no files are
+        truncated at the SDK's 100-item default limit. Calculates accurate total_count and
+        total_size_bytes across all matching files.
         """
         storage = self._get_storage()
 
@@ -491,26 +572,25 @@ class IndustryStorageService:
             categories_to_query = list(ALLOWED_INDUSTRY_CATEGORIES)
 
         all_items: List[IndustryFileItem] = []
+        seen_paths: set[str] = set()
 
         for cat in categories_to_query:
-            try:
-                # List files under category folder
-                raw_items = storage.list(cat)
-            except Exception as e:
-                logger.warning("Error listing files for category '%s': %s", cat, str(e))
-                continue
+            raw_items = self.list_category_objects(storage, cat)
 
             for raw in raw_items:
-                # Exclude folder placeholders or items without metadata/name
+                # Exclude folder placeholders or non-PDF items
                 name = raw.get("name")
                 if not name or not name.lower().endswith(".pdf"):
                     continue
 
+                storage_path = f"{cat}/{name}"
+                if storage_path in seen_paths:
+                    continue
+                seen_paths.add(storage_path)
+
                 metadata = raw.get("metadata") or {}
                 size = metadata.get("size") or raw.get("size") or 0
                 created_at = raw.get("created_at") or raw.get("updated_at")
-
-                storage_path = f"{cat}/{name}"
                 display_name = self.extract_display_name(name)
 
                 all_items.append(
@@ -530,16 +610,21 @@ class IndustryStorageService:
         total_count = len(all_items)
         total_size_bytes = sum(item.size_bytes for item in all_items)
 
-        # Apply pagination
-        paginated_files = all_items[offset : offset + limit]
+        safe_offset = max(0, offset)
+        if limit is None:
+            paginated_files = all_items[safe_offset:]
+            response_limit = total_count
+        else:
+            paginated_files = all_items[safe_offset : safe_offset + limit]
+            response_limit = limit
 
         return IndustryFileListResponse(
             success=True,
             files=paginated_files,
             total_count=total_count,
             total_size_bytes=total_size_bytes,
-            limit=limit,
-            offset=offset,
+            limit=response_limit,
+            offset=safe_offset,
         )
 
     def get_signed_download_url(

@@ -359,7 +359,7 @@ async def upload_industry_files_batch_endpoint(
 )
 async def list_industry_files(
     category: Optional[str] = Query(None, description="Optional category filter"),
-    limit: int = Query(20, ge=1, le=100, description="Number of items per page"),
+    limit: Optional[int] = Query(None, ge=1, description="Optional max number of items to return (omit for all files)"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
     current_admin: SafeAdmin = Depends(get_current_admin),
     storage_service: IndustryStorageService = Depends(get_industry_storage_service),

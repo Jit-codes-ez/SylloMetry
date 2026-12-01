@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   UploadCloud,
   FileText,
@@ -59,7 +59,7 @@ export default function AdminDashboard() {
   const [uploadSuccessDoc, setUploadSuccessDoc] = useState(null);
   const [errorMessage, setErrorMessage] = useState(null);
 
-  // Stored Files List State
+  // Stored Files List State (complete bucket dataset + client-side pagination)
   const [files, setFiles] = useState([]);
   const [totalCount, setTotalCount] = useState(0);
   const [totalSizeBytes, setTotalSizeBytes] = useState(0);
@@ -81,21 +81,17 @@ export default function AdminDashboard() {
   const progressIntervalRef = useRef(null);
 
   // ---------------------------------------------------------------------------
-  // Load stored industry files from backend API
+  // Load all stored industry files from backend API
   // ---------------------------------------------------------------------------
   const fetchFiles = useCallback(async () => {
     setIsLoadingFiles(true);
     try {
-      const offset = (currentPage - 1) * pageSize;
-      const res = await listIndustryFiles({
-        category: categoryFilter,
-        limit: pageSize,
-        offset,
-      });
+      const res = await listIndustryFiles();
 
       if (res && res.success) {
-        setFiles(res.files || []);
-        setTotalCount(res.total_count || 0);
+        const allFiles = Array.isArray(res.files) ? res.files : [];
+        setFiles(allFiles);
+        setTotalCount(typeof res.total_count === 'number' ? res.total_count : allFiles.length);
         setTotalSizeBytes(res.total_size_bytes || 0);
       }
     } catch (err) {
@@ -104,7 +100,7 @@ export default function AdminDashboard() {
     } finally {
       setIsLoadingFiles(false);
     }
-  }, [categoryFilter, currentPage]);
+  }, []);
 
   // ---------------------------------------------------------------------------
   // Load registered documents with linked occupations
@@ -172,8 +168,11 @@ export default function AdminDashboard() {
     return () => clearTimeout(timer);
   }, [uploadSuccessDoc]);
 
-  // Set of registered storage paths to identify registration status in stored files table
-  const registeredPathSet = new Set(registeredDocs.map((d) => d.storage_path));
+  // Map of registered storage paths -> document record for O(1) row lookup
+  const registeredDocMap = useMemo(
+    () => new Map(registeredDocs.map((d) => [d.storage_path, d])),
+    [registeredDocs]
+  );
 
   // ---------------------------------------------------------------------------
   // Drag and Drop & File Picker Handlers
@@ -345,6 +344,9 @@ export default function AdminDashboard() {
     setIsUploading(false);
 
     // Refresh both stored files and registered docs
+    if (successes.length > 0) {
+      setCurrentPage(1);
+    }
     await fetchFiles();
     await fetchRegisteredDocs();
 
@@ -420,7 +422,21 @@ export default function AdminDashboard() {
     admin?.email?.split('@')[0] ||
     'Administrator';
 
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const filteredFiles = useMemo(() => {
+    if (!categoryFilter) return files;
+    return files.filter((file) => file.category === categoryFilter);
+  }, [files, categoryFilter]);
+
+  const filteredCount = filteredFiles.length;
+  const totalPages = Math.max(1, Math.ceil(filteredCount / pageSize));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const startIndex = filteredCount === 0 ? 0 : (safeCurrentPage - 1) * pageSize + 1;
+  const endIndex = Math.min(filteredCount, safeCurrentPage * pageSize);
+
+  const paginatedFiles = useMemo(() => {
+    const start = (safeCurrentPage - 1) * pageSize;
+    return filteredFiles.slice(start, start + pageSize);
+  }, [filteredFiles, safeCurrentPage, pageSize]);
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-[#1C040E] via-[#140209] to-[#0E0106] text-[#FFF5E4] pt-24 pb-16 selection:bg-[#C73659]/30 selection:text-white">
@@ -912,7 +928,7 @@ export default function AdminDashboard() {
                 <Loader2 size={28} className="mx-auto text-[#C73659] animate-spin" />
                 <p className="text-xs text-[#FFBAC7]">Loading files from Supabase Storage...</p>
               </div>
-            ) : files.length === 0 ? (
+            ) : filteredCount === 0 ? (
               <div className="rounded-2xl border border-dashed border-[#850E35]/35 bg-[#18030C]/50 p-10 text-center space-y-2">
                 <FileText size={32} className="mx-auto text-[#850E35]/70" />
                 <p className="text-sm font-semibold text-white">No industry files found</p>
@@ -935,11 +951,9 @@ export default function AdminDashboard() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#850E35]/20">
-                    {files.map((file) => {
+                    {paginatedFiles.map((file) => {
                       const isDownloadingThis = downloadingPath === file.storage_path;
-                      const registeredDoc = registeredDocs.find((d) => d.storage_path === file.storage_path);
-                      const isRegistered = Boolean(registeredDoc);
-                      const categoryClass = CATEGORY_STYLES[file.category] || 'bg-[#3A1024] text-[#FFA8B8] border-[#850E35]/60';
+                      const registeredDoc = registeredDocMap.get(file.storage_path);
                       const formattedDate = file.upload_date
                         ? new Date(file.upload_date).toLocaleDateString(undefined, {
                             year: 'numeric',
@@ -1026,25 +1040,26 @@ export default function AdminDashboard() {
             )}
 
             {/* Pagination Controls */}
-            {totalCount > pageSize && (
+            {filteredCount > pageSize && (
               <div className="mt-6 flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-[#850E35]/30 text-xs text-[#FFBAC7]">
                 <p>
                   Showing{' '}
                   <span className="font-bold text-white">
-                    {Math.min(totalCount, (currentPage - 1) * pageSize + 1)}
+                    {startIndex}
                   </span>{' '}
                   to{' '}
                   <span className="font-bold text-white">
-                    {Math.min(totalCount, currentPage * pageSize)}
+                    {endIndex}
                   </span>{' '}
-                  of <span className="font-bold text-white">{totalCount}</span> documents
+                  of <span className="font-bold text-white">{filteredCount}</span>{' '}
+                  {categoryFilter ? 'filtered documents' : 'documents'}
                 </p>
 
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    disabled={currentPage <= 1 || isLoadingFiles}
+                    onClick={() => setCurrentPage((p) => Math.max(1, Math.min(totalPages, p) - 1))}
+                    disabled={safeCurrentPage <= 1 || isLoadingFiles}
                     className="p-1.5 rounded-lg bg-[#18030C] border border-[#850E35]/40 text-[#FFA8B8] hover:text-white disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-not-allowed"
                     title="Previous page"
                   >
@@ -1052,13 +1067,13 @@ export default function AdminDashboard() {
                   </button>
 
                   <span className="px-3 py-1 rounded-lg bg-[#18030C] border border-[#850E35]/40 text-xs font-semibold text-white">
-                    Page {currentPage} of {totalPages}
+                    Page {safeCurrentPage} of {totalPages}
                   </span>
 
                   <button
                     type="button"
                     onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    disabled={currentPage >= totalPages || isLoadingFiles}
+                    disabled={safeCurrentPage >= totalPages || isLoadingFiles}
                     className="p-1.5 rounded-lg bg-[#18030C] border border-[#850E35]/40 text-[#FFA8B8] hover:text-white disabled:opacity-40 transition-colors cursor-pointer disabled:cursor-not-allowed"
                     title="Next page"
                   >

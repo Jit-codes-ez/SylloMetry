@@ -333,10 +333,10 @@ export async function uploadIndustryFilesBatch(files, category) {
 }
 
 /**
- * 11. List stored industry PDF documents with optional category filtering and pagination.
+ * 11. List stored industry PDF documents with optional category filtering and optional limit/offset.
  * GET /api/admin/industry-files
  */
-export async function listIndustryFiles({ category = '', limit = 10, offset = 0 } = {}) {
+export async function listIndustryFiles({ category = '', limit = null, offset = 0 } = {}) {
   const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
   const headers = {};
   if (accessToken) {
@@ -345,10 +345,19 @@ export async function listIndustryFiles({ category = '', limit = 10, offset = 0 
 
   const params = new URLSearchParams();
   if (category) params.append('category', category);
-  params.append('limit', String(limit));
-  params.append('offset', String(offset));
+  if (limit !== null && limit !== undefined) {
+    params.append('limit', String(limit));
+  }
+  if (offset) {
+    params.append('offset', String(offset));
+  }
 
-  const response = await fetch(`${API_BASE}/api/admin/industry-files?${params.toString()}`, {
+  const queryString = params.toString();
+  const url = queryString
+    ? `${API_BASE}/api/admin/industry-files?${queryString}`
+    : `${API_BASE}/api/admin/industry-files`;
+
+  const response = await fetch(url, {
     headers,
   });
 

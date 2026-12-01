@@ -54,7 +54,7 @@ class IndustryDocumentService:
         registered_paths = {row["storage_path"] for row in (doc_res.data or []) if row.get("storage_path")}
 
         # 2. Fetch all stored files in bucket
-        files_res = self.storage_service.list_industry_files(limit=1000, offset=0)
+        files_res = self.storage_service.list_industry_files()
         stored_files = files_res.files
 
         # 3. Filter for unregistered files only
@@ -102,7 +102,7 @@ class IndustryDocumentService:
         # 3. Verify file exists in bucket
         storage = client.storage.from_(self.bucket_name)
         try:
-            files_in_cat = storage.list(category)
+            files_in_cat = self.storage_service.list_category_objects(storage, category)
             file_exists = any(item.get("name") == filename for item in files_in_cat)
         except Exception as e:
             logger.error("Error inspecting bucket for file existence '%s': %s", storage_path, str(e))

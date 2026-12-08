@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState, useEffect } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   UploadCloud,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   Trash2,
   RotateCcw,
   Loader2,
+  X,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -111,7 +112,8 @@ export const FileUploadDropZone = ({
   const isFileTypeAccepted = (file) => {
     if (!accept) return true;
     const acceptedTypes = accept.split(',').map((t) => t.trim().toLowerCase());
-    const fileExt = `.${file.name.split('.').pop()?.toLowerCase()}`;
+    const hasDot = file.name.includes('.');
+    const fileExt = hasDot ? `.${file.name.split('.').pop()?.toLowerCase()}` : '';
     const fileMime = file.type?.toLowerCase() || '';
 
     return acceptedTypes.some((type) => {
@@ -245,7 +247,7 @@ export const FileUploadDropZone = ({
               {isDisabled ? (
                 <>
                   <span className="font-semibold text-[#850E35]/60">
-                    Upload disabled
+                    {isLimitReached ? 'Upload disabled' : 'Upload in progress'}
                   </span>
                   {isLimitReached && (
                     <span className="text-[#850E35]/50">
@@ -267,7 +269,7 @@ export const FileUploadDropZone = ({
               'text-xs transition-colors',
               errorMessage ? 'text-red-500 font-medium' : isDisabled ? 'text-[#850E35]/50 font-medium' : 'text-[#850E35]/60'
             )}>
-              {errorMessage || (isDisabled && isLimitReached ? disabledHint : hint)}
+              {errorMessage || (isDisabled ? disabledHint || hint : hint)}
             </p>
           </div>
         </>
@@ -278,8 +280,8 @@ export const FileUploadDropZone = ({
 
 /**
  * File List Item Component supporting all states:
- * 1. Uploading with Progress fill & percentage
- * 2. 100% Completed
+ * 1. Uploading (loading indicator without fabricated percentage)
+ * 2. Completed / Uploaded
  * 3. Cancelled / Failed Card with Red outline & Try Again action
  * 4. Wrong File Warning Card with alert message
  */
@@ -287,6 +289,9 @@ export const FileListItem = ({
   name,
   size,
   progress = 100,
+  uploadPhase = null,
+  isUploading: isUploadingProp = false,
+  pageCount = null,
   failed = false,
   isInvalid = false,
   errorMessage,
@@ -294,8 +299,16 @@ export const FileListItem = ({
   onRetry,
   className,
 }) => {
-  const isComplete = !failed && !isInvalid && progress === 100;
-  const isUploading = !failed && !isInvalid && progress < 100;
+  const isUploading =
+    Boolean(isUploadingProp) ||
+    (!failed &&
+      !isInvalid &&
+      (uploadPhase === 'uploading' ||
+        uploadPhase === 'processing' ||
+        (typeof progress === 'number' && progress < 100)));
+  const isProcessing = isUploading && uploadPhase === 'processing';
+  const hasRealPercent = isUploading && !isProcessing && typeof progress === 'number' && progress < 100;
+  const isComplete = !failed && !isInvalid && !isUploading;
   const ext = name.split('.').pop() || '';
 
   return (
@@ -311,11 +324,14 @@ export const FileListItem = ({
         className
       )}
     >
-      {/* Progress Fill Background (as seen in Untitled UI demo) */}
+      {/* Subtle loading fill for active upload / processing */}
       {isUploading && (
         <div
-          className="absolute inset-y-0 left-0 bg-[#850E35]/8 dark:bg-white/10 transition-all duration-150 ease-out pointer-events-none rounded-xl"
-          style={{ width: `${progress}%` }}
+          className={cn(
+            'absolute inset-y-0 left-0 bg-[#850E35]/8 dark:bg-white/10 transition-all duration-150 ease-out pointer-events-none rounded-xl',
+            hasRealPercent ? '' : 'w-full animate-pulse'
+          )}
+          style={hasRealPercent ? { width: `${progress}%` } : undefined}
         />
       )}
 
@@ -329,7 +345,7 @@ export const FileListItem = ({
             {name}
           </p>
 
-          {/* Delete / Remove Action */}
+          {/* Cancel (while active) or Remove (when idle/failed) Action */}
           {onDelete && (
             <button
               type="button"
@@ -338,9 +354,10 @@ export const FileListItem = ({
                 onDelete();
               }}
               className="rounded-lg p-1 text-[#850E35]/40 transition-colors hover:bg-[#850E35]/10 hover:text-[#850E35] active:scale-95 cursor-pointer"
-              title="Remove file"
+              title={isUploading ? 'Cancel upload' : 'Remove file'}
+              aria-label={isUploading ? 'Cancel upload' : 'Remove file'}
             >
-              <Trash2 className="h-4 w-4 stroke-[1.8]" />
+              {isUploading ? <X className="h-4 w-4 stroke-[2]" /> : <Trash2 className="h-4 w-4 stroke-[1.8]" />}
             </button>
           )}
         </div>
@@ -349,8 +366,8 @@ export const FileListItem = ({
         {failed ? (
           /* Cancelled / Upload Failed State */
           <div className="mt-1">
-            <p className="text-xs text-[#1E040D]/65 font-medium">
-              Upload failed, please try again
+            <p className="text-xs text-red-700 font-medium">
+              {errorMessage || 'Upload failed, please try again'}
             </p>
             {onRetry && (
               <button
@@ -369,33 +386,51 @@ export const FileListItem = ({
             <span>{errorMessage || 'Wrong file format or size limit exceeded'}</span>
           </div>
         ) : (
-          /* Normal Uploading or Completed State */
-          <div className="mt-1 flex items-center gap-2 text-xs text-[#1E040D]/70 font-medium">
+          /* Normal Uploading, Processing, or Completed State */
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#1E040D]/70 font-medium">
             <span>{getReadableFileSize(size)}</span>
+
+            {typeof pageCount === 'number' && (
+              <>
+                <span className="text-[#850E35]/30">•</span>
+                <span>{pageCount} {pageCount === 1 ? 'page' : 'pages'}</span>
+              </>
+            )}
 
             <span className="text-[#850E35]/30">|</span>
 
             {isComplete ? (
               <div className="flex items-center gap-1.5 text-emerald-600 font-semibold">
                 <CheckCircle2 className="h-4 w-4 stroke-[2.5]" />
-                <span>100%</span>
+                <span>Uploaded</span>
+              </div>
+            ) : isProcessing ? (
+              <div className="flex items-center gap-1.5 text-[#850E35] font-semibold">
+                <Loader2 className="h-4 w-4 animate-spin text-[#850E35]" />
+                <span>Processing PDF...</span>
               </div>
             ) : (
               <div className="flex items-center gap-1.5 text-[#850E35] font-semibold">
                 <Loader2 className="h-4 w-4 animate-spin text-[#850E35]" />
-                <span>{progress}%</span>
+                <span>
+                  {hasRealPercent ? `Uploading PDF... ${progress}%` : 'Uploading PDF...'}
+                </span>
               </div>
             )}
           </div>
         )}
 
-        {/* Thin Linear Progress Bar for active uploads */}
+        {/* Loading Bar for active uploads & backend processing */}
         {isUploading && (
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#850E35]/15">
-            <div
-              className="h-full rounded-full bg-[#850E35] transition-all duration-150 ease-out"
-              style={{ width: `${progress}%` }}
-            />
+            {hasRealPercent ? (
+              <div
+                className="h-full rounded-full bg-[#850E35] transition-all duration-150 ease-out"
+                style={{ width: `${progress}%` }}
+              />
+            ) : (
+              <div className="h-full w-2/5 rounded-full bg-[#850E35] animate-pulse" />
+            )}
           </div>
         )}
       </div>
@@ -432,13 +467,18 @@ export const FileUpload = {
 export const normalizeFileItem = (item, idx = 0) => {
   if (!item) return null;
   const isRawFile = typeof File !== 'undefined' && item instanceof File;
-  const id = item.id || `file-${idx}-${item.name || Math.random().toString(36).substring(2, 9)}`;
+  const id = item.id || item.document_id || `file-${idx}-${item.name || item.document_name || Math.random().toString(36).substring(2, 9)}`;
   return {
     id,
     file: item.file || (isRawFile ? item : null),
-    name: item.name || 'Uploaded Document',
-    size: typeof item.size === 'number' ? item.size : 0,
-    progress: typeof item.progress === 'number' ? item.progress : 100,
+    documentId: item.documentId ?? item.document_id ?? null,
+    name: item.name || item.document_name || 'Uploaded Document',
+    size: typeof item.size === 'number' ? item.size : (typeof item.file_size_bytes === 'number' ? item.file_size_bytes : 0),
+    pageCount: item.pageCount ?? item.page_count ?? null,
+    createdAt: item.createdAt ?? item.created_at ?? null,
+    progress: item.progress === null ? null : (typeof item.progress === 'number' ? item.progress : 100),
+    uploadPhase: item.uploadPhase || null,
+    isUploading: Boolean(item.isUploading),
     failed: Boolean(item.failed),
     isInvalid: Boolean(item.isInvalid),
     errorMessage: item.errorMessage || null,
@@ -460,116 +500,148 @@ export default function FileUploadComponent({
   accept,
   allowsMultiple = false,
   isDisabled = false,
+  clearOnUploadSuccess = false,
   initialFiles = [],
   onFilesChange,
+  onUploadFile,
   className,
   ...props
 }) {
-  const [files, setFiles] = useState(() => normalizeFiles(initialFiles));
-  const activeTimersRef = useRef(new Map());
+  const normalizedInitial = normalizeFiles(initialFiles);
+  const initialSig = normalizedInitial.map((f) => `${f.id}-${f.name}-${f.size}`).join('|');
+  const [prevInitialSig, setPrevInitialSig] = useState(initialSig);
+  const [files, setFiles] = useState(() => normalizedInitial);
+  const abortControllersRef = useRef(new Map());
+  const isMountedRef = useRef(true);
 
-  // Clean up timers on unmount
   useEffect(() => {
+    isMountedRef.current = true;
+    const controllers = abortControllersRef.current;
     return () => {
-      activeTimersRef.current.forEach((t) => clearInterval(t));
-      activeTimersRef.current.clear();
+      isMountedRef.current = false;
+      controllers.forEach((ctrl) => ctrl.abort());
+      controllers.clear();
     };
   }, []);
 
-  // Sync internal files when initialFiles changes from parent (e.g. navigation return, reset)
-  useEffect(() => {
-    // If an upload is actively animating, never wipe it
-    const isActivelyUploading = files.some((f) => !f.failed && !f.isInvalid && f.progress < 100);
-    if (isActivelyUploading) {
-      return;
-    }
-
-    const normalized = normalizeFiles(initialFiles);
-    // If parent explicitly cleared initialFiles (e.g. Upload Another)
-    if (normalized.length === 0) {
-      setFiles((prev) => (prev.length > 0 ? [] : prev));
-      return;
-    }
-    // If parent passed initial files from storage
-    setFiles((prev) => {
-      const prevSig = prev.map((f) => `${f.name}-${f.size}`).join('|');
-      const newSig = normalized.map((f) => `${f.name}-${f.size}`).join('|');
-      if (prevSig !== newSig) {
-        return normalized;
+  // Sync internal files when initialFiles changes from parent
+  if (initialSig !== prevInitialSig) {
+    setPrevInitialSig(initialSig);
+    const isActivelyUploadingNow = files.some((f) => f.isUploading);
+    if (!isActivelyUploadingNow) {
+      if (normalizedInitial.length === 0) {
+        setFiles((prev) => prev.filter((f) => f.failed || f.isInvalid));
+      } else {
+        setFiles(normalizedInitial);
       }
-      return prev;
-    });
-  }, [initialFiles]);
+    }
+  }
 
+  const isActivelyUploading = files.some((f) => f.isUploading);
+  const isProcessingOnServer = files.some((f) => f.isUploading && f.uploadPhase === 'processing');
   const effectiveMaxFiles = allowsMultiple ? (maxFiles ?? Infinity) : 1;
-  const isLimitReached = files.length >= effectiveMaxFiles;
-  const isDropzoneDisabled = isDisabled || isLimitReached;
+  const completedCount = files.filter((f) => !f.failed && !f.isInvalid).length;
+  const isLimitReached = completedCount >= effectiveMaxFiles;
+  const isDropzoneDisabled = isDisabled || isLimitReached || isActivelyUploading;
 
-  // Realistic progressive upload simulator with natural easing curve
-  const startFileUpload = (item) => {
+  const startFileUpload = async (item) => {
     const file = item.file;
-    const startTime = Date.now();
-    const fileSize = file?.size || item.size || 500000;
+    if (!file) return;
 
-    // Scale duration naturally: 700ms for small files, up to 1300ms for large files
-    const targetDuration = Math.min(
-      1300,
-      Math.max(700, Math.round((fileSize / (3 * 1024 * 1024)) * 600 + 700))
-    );
-
-    let currentProgress = 12;
-    const intervalMs = 35;
-
-    const timer = setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      const rawFactor = Math.min(1, elapsed / targetDuration);
-      // Quad ease-out: starts fast, smoothly decelerates toward 100%
-      const easeFactor = 1 - Math.pow(1 - rawFactor, 2);
-      const nextProgress = Math.min(97, Math.max(currentProgress, Math.round(easeFactor * 97)));
-
-      currentProgress = nextProgress;
-
-      setFiles((prev) =>
-        prev.map((f) => (f.id === item.id ? { ...f, progress: nextProgress } : f))
-      );
-
-      if (elapsed >= targetDuration) {
-        clearInterval(timer);
-        activeTimersRef.current.delete(item.id);
-
-        setFiles((prev) => {
-          const next = prev.map((f) => (f.id === item.id ? { ...f, progress: 100 } : f));
-          const completed = next.filter((f) => !f.failed && !f.isInvalid && f.progress === 100);
-          onFilesChange?.(completed.map((i) => i.file || i));
-          return next;
-        });
-      }
-    }, intervalMs);
-
-    activeTimersRef.current.set(item.id, timer);
-
-    // Verify real file readability with browser FileReader
-    if (file && typeof FileReader !== 'undefined') {
-      const reader = new FileReader();
-      reader.onerror = () => {
-        clearInterval(timer);
-        activeTimersRef.current.delete(item.id);
-        setFiles((prev) =>
-          prev.map((f) =>
-            f.id === item.id
-              ? { ...f, failed: true, errorMessage: 'Failed to read file from disk' }
-              : f
-          )
+    if (!onUploadFile) {
+      setFiles((prev) => {
+        const next = prev.map((f) =>
+          f.id === item.id
+            ? { ...f, isUploading: false, uploadPhase: null, progress: 100, failed: false }
+            : f
         );
-      };
-      reader.readAsArrayBuffer(file.slice(0, Math.min(file.size, 512 * 1024)));
+        const completed = next.filter((f) => !f.failed && !f.isInvalid && !f.isUploading);
+        onFilesChange?.(completed.map((i) => i.file || i));
+        return next;
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    abortControllersRef.current.set(item.id, controller);
+
+    try {
+      const result = await onUploadFile(file, {
+        signal: controller.signal,
+        onProgress: ({ phase, percent }) => {
+          if (!isMountedRef.current || controller.signal.aborted) return;
+          setFiles((prev) =>
+            prev.map((f) =>
+              f.id === item.id
+                ? {
+                    ...f,
+                    isUploading: true,
+                    uploadPhase: phase,
+                    progress: typeof percent === 'number' ? percent : null,
+                  }
+                : f
+            )
+          );
+        },
+      });
+
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      const uploadedDoc = result?.document || result;
+
+      setFiles((prev) => {
+        if (clearOnUploadSuccess) {
+          return prev.filter((f) => f.id !== item.id);
+        }
+        const next = prev.map((f) =>
+          f.id === item.id
+            ? {
+                ...f,
+                isUploading: false,
+                uploadPhase: null,
+                progress: 100,
+                failed: false,
+                errorMessage: null,
+                documentId: uploadedDoc?.document_id ?? null,
+                name: uploadedDoc?.document_name || f.name,
+                size: typeof uploadedDoc?.file_size_bytes === 'number' ? uploadedDoc.file_size_bytes : f.size,
+                pageCount: uploadedDoc?.page_count ?? null,
+                createdAt: uploadedDoc?.created_at ?? null,
+              }
+            : f
+        );
+        const completed = next.filter((f) => !f.failed && !f.isInvalid && !f.isUploading);
+        onFilesChange?.(completed);
+        return next;
+      });
+    } catch (err) {
+      if (err?.isAborted || controller.signal.aborted || !isMountedRef.current) {
+        return;
+      }
+      const message = err?.message || 'Upload failed, please try again';
+      setFiles((prev) =>
+        prev.map((f) =>
+          f.id === item.id
+            ? {
+                ...f,
+                isUploading: false,
+                uploadPhase: null,
+                progress: 0,
+                failed: true,
+                errorMessage: message,
+              }
+            : f
+        )
+      );
+    } finally {
+      abortControllersRef.current.delete(item.id);
     }
   };
 
   const handleDropFiles = (acceptedFiles) => {
     if (isDropzoneDisabled) return;
 
-    const availableSlots = Math.max(0, effectiveMaxFiles - files.length);
+    const availableSlots = Math.max(0, effectiveMaxFiles - completedCount);
     const filesToTake = allowsMultiple ? acceptedFiles.slice(0, availableSlots) : acceptedFiles.slice(0, 1);
 
     if (!filesToTake.length) return;
@@ -579,15 +651,19 @@ export default function FileUploadComponent({
       file,
       name: file.name,
       size: file.size,
-      progress: 12, // Initial progress shown immediately
+      progress: null,
+      uploadPhase: onUploadFile ? 'uploading' : null,
+      isUploading: Boolean(onUploadFile),
       failed: false,
       isInvalid: false,
+      errorMessage: null,
     }));
 
-    const updated = allowsMultiple ? [...files, ...newItems] : newItems;
+    const updated = allowsMultiple
+      ? [...files.filter((f) => !f.failed && !f.isInvalid), ...newItems]
+      : newItems;
     setFiles(updated);
 
-    // Start realistic upload animation
     newItems.forEach((item) => startFileUpload(item));
   };
 
@@ -600,15 +676,17 @@ export default function FileUploadComponent({
       name: file.name,
       size: file.size,
       progress: 0,
+      uploadPhase: null,
+      isUploading: false,
       failed: false,
       isInvalid: true,
-      errorMessage: 'Wrong file format • Unsupported file type',
+      errorMessage: 'Wrong file format • Please upload a PDF file',
     }));
 
     const updated = allowsMultiple ? [...files, ...invalidItems] : invalidItems;
     setFiles(updated);
-    const completed = updated.filter((f) => !f.failed && !f.isInvalid && f.progress === 100);
-    onFilesChange?.(completed.map((i) => i.file || i));
+    const completed = updated.filter((f) => !f.failed && !f.isInvalid && !f.isUploading);
+    onFilesChange?.(completed);
   };
 
   const handleSizeLimitExceed = (oversizedFiles) => {
@@ -620,6 +698,8 @@ export default function FileUploadComponent({
       name: file.name,
       size: file.size,
       progress: 0,
+      uploadPhase: null,
+      isUploading: false,
       failed: false,
       isInvalid: true,
       errorMessage: `File exceeds maximum ${getReadableFileSize(maxSize)} limit`,
@@ -627,30 +707,35 @@ export default function FileUploadComponent({
 
     const updated = allowsMultiple ? [...files, ...invalidItems] : invalidItems;
     setFiles(updated);
-    const completed = updated.filter((f) => !f.failed && !f.isInvalid && f.progress === 100);
-    onFilesChange?.(completed.map((i) => i.file || i));
+    const completed = updated.filter((f) => !f.failed && !f.isInvalid && !f.isUploading);
+    onFilesChange?.(completed);
   };
 
   const handleDelete = (id) => {
-    if (activeTimersRef.current.has(id)) {
-      clearInterval(activeTimersRef.current.get(id));
-      activeTimersRef.current.delete(id);
+    if (abortControllersRef.current.has(id)) {
+      abortControllersRef.current.get(id).abort();
+      abortControllersRef.current.delete(id);
     }
+
     const updated = files.filter((f) => f.id !== id);
     setFiles(updated);
-    const completed = updated.filter((f) => !f.failed && !f.isInvalid && f.progress === 100);
-    onFilesChange?.(completed.map((i) => i.file || i));
+    const completed = updated.filter((f) => !f.failed && !f.isInvalid && !f.isUploading);
+    onFilesChange?.(completed);
   };
 
   const handleRetry = (id) => {
+    if (isActivelyUploading) return;
     const item = files.find((f) => f.id === id);
-    if (!item) return;
+    if (!item || !item.file) return;
 
     const resetItem = {
       ...item,
       failed: false,
       isInvalid: false,
-      progress: 12,
+      isUploading: Boolean(onUploadFile),
+      uploadPhase: onUploadFile ? 'uploading' : null,
+      progress: null,
+      errorMessage: null,
     };
 
     setFiles((prev) => prev.map((f) => (f.id === id ? resetItem : f)));
@@ -665,8 +750,14 @@ export default function FileUploadComponent({
         accept={accept}
         allowsMultiple={allowsMultiple}
         isDisabled={isDropzoneDisabled}
-        isLimitReached={isLimitReached}
-        disabledHint="Delete the uploaded file below to upload another"
+        isLimitReached={isLimitReached && !isActivelyUploading}
+        disabledHint={
+          isProcessingOnServer
+            ? 'Processing PDF on server... Please wait.'
+            : isActivelyUploading
+            ? 'Uploading PDF syllabus to server... Please wait.'
+            : 'Delete the uploaded file below to upload another'
+        }
         onDropFiles={handleDropFiles}
         onDropUnacceptedFiles={handleDropUnacceptedFiles}
         onSizeLimitExceed={handleSizeLimitExceed}
@@ -680,11 +771,14 @@ export default function FileUploadComponent({
               name={item.name}
               size={item.size}
               progress={item.progress}
+              uploadPhase={item.uploadPhase}
+              isUploading={item.isUploading}
+              pageCount={item.pageCount}
               failed={item.failed}
               isInvalid={item.isInvalid}
               errorMessage={item.errorMessage}
               onDelete={() => handleDelete(item.id)}
-              onRetry={() => handleRetry(item.id)}
+              onRetry={item.file ? () => handleRetry(item.id) : undefined}
             />
           ))}
         </FileUpload.List>

@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   ArrowLeft,
@@ -563,6 +563,11 @@ function CareerSimulationLab() {
 export default function Analytics({ isLoading = false }) {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+
+  const requestedDocumentId =
+    searchParams.get("documentId") || location.state?.documentId || null;
 
   const savedCurriculumState = useMemo(() => {
     try {
@@ -578,7 +583,10 @@ export default function Analytics({ isLoading = false }) {
     savedCurriculumState?.analysisComplete && savedCurriculumState?.files?.length > 0
   );
 
-  const curriculumDocName = savedCurriculumState?.files?.[0]?.name || null;
+  const curriculumDocName =
+    location.state?.documentName ||
+    savedCurriculumState?.files?.[0]?.name ||
+    (requestedDocumentId ? `Document #${requestedDocumentId}` : null);
 
   useEffect(() => {
     if (!isAnalyzed) {

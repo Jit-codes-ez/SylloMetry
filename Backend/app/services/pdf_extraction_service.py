@@ -33,15 +33,131 @@ def normalize_line_digits(line: str) -> str:
     return re.sub(r"\d+", "#", line.strip())
 
 
+def extract_pages_from_bytes(
+    pdf_bytes: bytes,
+    source_label: str = "pdf_bytes",
+) -> List[Dict[str, Any]]:
+    """
+    Shared PyMuPDF PDF extraction engine operating directly on raw PDF bytes.
+    Independent of Supabase Storage and database records so it can serve both
+    industry documents and academic syllabus PDFs.
+    - Opens PDF bytes via PyMuPDF and guarantees resource cleanup
+    - Enforces max 80-page threshold (rejects with 400)
+    - Removes repeated short header/footer lines appearing on >= 50% of pages
+    - Collapses inner whitespace within lines while preserving line breaks
+    - Rejects completely empty/scanned PDFs (total_chars == 0) with 400
+    - Returns structured list of pages:
+      [{ "page_number": int, "text": str, "char_count": int, "low_text": bool, "is_empty": bool, "snippet": str }, ...]
+    """
+    # 1. Open PDF with PyMuPDF
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as e:
+        logger.error("PyMuPDF failed to parse %s: %s", source_label, str(e))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to parse PDF document: {str(e)}",
+        )
+
+    try:
+        total_pages = len(doc)
+
+        # 2. Enforce page limit (<= 80 pages)
+        if total_pages > MAX_ALLOWED_PAGES:
+            logger.warning(
+                "Rejected %s exceeding %d pages: found %d pages",
+                source_label,
+                MAX_ALLOWED_PAGES,
+                total_pages,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Document exceeds the {MAX_ALLOWED_PAGES}-page limit (found {total_pages} pages). Processing high-page documents is not supported.",
+            )
+
+        # 3. First pass: Collect raw lines per page & count repeating header/footer patterns
+        raw_pages_lines: List[List[str]] = []
+        pattern_page_counts: Counter[str] = Counter()
+
+        for page_idx in range(total_pages):
+            page = doc[page_idx]
+            raw_text = page.get_text("text") or ""
+            lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+            raw_pages_lines.append(lines)
+
+            # Count unique normalized short line patterns on this page
+            page_patterns = set()
+            for line in lines:
+                if len(line) <= MAX_HEADER_LINE_LENGTH:
+                    norm = normalize_line_digits(line)
+                    if norm:
+                        page_patterns.add(norm)
+
+            for p in page_patterns:
+                pattern_page_counts[p] += 1
+    finally:
+        doc.close()
+
+    # Drop short lines that repeat on at least half of the pages (for docs with >= 2 pages)
+    min_repeats_to_drop = max(2, (total_pages + 1) // 2) if total_pages >= 2 else 999999
+    repeated_patterns_to_drop = {
+        pattern for pattern, count in pattern_page_counts.items() if count >= min_repeats_to_drop
+    }
+
+    # 4. Second pass: Filter repeated headers/footers & clean whitespace
+    extracted_results: List[Dict[str, Any]] = []
+
+    for page_idx, lines in enumerate(raw_pages_lines):
+        page_num = page_idx + 1
+        cleaned_lines: List[str] = []
+
+        for line in lines:
+            norm = normalize_line_digits(line)
+            if norm in repeated_patterns_to_drop:
+                continue
+
+            collapsed = clean_line_whitespace(line)
+            if collapsed:
+                cleaned_lines.append(collapsed)
+
+        page_text = "\n".join(cleaned_lines).strip()
+        char_count = len(page_text)
+        low_text = char_count < LOW_TEXT_THRESHOLD_CHARS
+        snippet = page_text[:300] if page_text else ""
+
+        is_empty = char_count == 0
+
+        extracted_results.append({
+            "page_number": page_num,
+            "text": page_text,
+            "char_count": char_count,
+            "low_text": low_text,
+            "is_empty": is_empty,
+            "snippet": snippet,
+        })
+
+    # Validate that entire document is not empty / scanned
+    total_chars = sum(p["char_count"] for p in extracted_results)
+    if total_chars == 0:
+        logger.warning(
+            "PDF %s yielded 0 extractable characters. Scanned image or corrupted file.",
+            source_label,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The PDF contains no usable text. It may be a scanned image or corrupted document. A text-based PDF is required.",
+        )
+
+    return extracted_results
+
+
 def extract_pages(document_id: int) -> List[Dict[str, Any]]:
     """
-    Core reusable extraction function for industry documents:
+    Core reusable extraction wrapper for registered industry documents:
     - Retrieves PDF binary from Supabase Storage for given document_id
-    - Enforces max 80-page threshold (rejects with 400)
-    - Removes repeated header/footer lines appearing on >= 50% of pages
-    - Collapses inner whitespace within lines while preserving line breaks
+    - Delegates PyMuPDF extraction & validation to extract_pages_from_bytes()
     - Returns structured list of pages:
-      [{ "page_number": int, "text": str, "char_count": int, "low_text": bool, "snippet": str }, ...]
+      [{ "page_number": int, "text": str, "char_count": int, "low_text": bool, "is_empty": bool, "snippet": str }, ...]
     Reused by document text preview and subsequent LLM skill extraction.
     """
     admin_client = get_supabase_admin_client()
@@ -80,108 +196,11 @@ def extract_pages(document_id: int) -> List[Dict[str, Any]]:
             detail=f"Failed to retrieve document file from storage: {str(e)}",
         )
 
-    # 3. Open PDF with PyMuPDF
-    try:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    except Exception as e:
-        logger.error("PyMuPDF failed to parse document '%s': %s", storage_path, str(e))
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to parse PDF document: {str(e)}",
-        )
-
-    try:
-        total_pages = len(doc)
-
-        # 4. Enforce page limit (<= 80 pages)
-        if total_pages > MAX_ALLOWED_PAGES:
-            logger.warning(
-                "Rejected document %d (%s) exceeding %d pages: found %d pages",
-                document_id,
-                storage_path,
-                MAX_ALLOWED_PAGES,
-                total_pages,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Document exceeds the {MAX_ALLOWED_PAGES}-page limit (found {total_pages} pages). Processing high-page documents is not supported.",
-            )
-
-        # 5. First pass: Collect raw lines per page & count repeating header/footer patterns
-        raw_pages_lines: List[List[str]] = []
-        pattern_page_counts: Counter[str] = Counter()
-
-        for page_idx in range(total_pages):
-            page = doc[page_idx]
-            raw_text = page.get_text("text") or ""
-            lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
-            raw_pages_lines.append(lines)
-
-            # Count unique normalized short line patterns on this page
-            page_patterns = set()
-            for line in lines:
-                if len(line) <= MAX_HEADER_LINE_LENGTH:
-                    norm = normalize_line_digits(line)
-                    if norm:
-                        page_patterns.add(norm)
-
-            for p in page_patterns:
-                pattern_page_counts[p] += 1
-    finally:
-        doc.close()
-
-    # Drop short lines that repeat on at least half of the pages (for docs with >= 2 pages)
-    min_repeats_to_drop = max(2, (total_pages + 1) // 2) if total_pages >= 2 else 999999
-    repeated_patterns_to_drop = {
-        pattern for pattern, count in pattern_page_counts.items() if count >= min_repeats_to_drop
-    }
-
-    # 6. Second pass: Filter repeated headers/footers & clean whitespace
-    extracted_results: List[Dict[str, Any]] = []
-
-    for page_idx, lines in enumerate(raw_pages_lines):
-        page_num = page_idx + 1
-        cleaned_lines: List[str] = []
-
-        for line in lines:
-            norm = normalize_line_digits(line)
-            if norm in repeated_patterns_to_drop:
-                continue
-
-            collapsed = clean_line_whitespace(line)
-            if collapsed:
-                cleaned_lines.append(collapsed)
-
-        page_text = "\n".join(cleaned_lines).strip()
-        char_count = len(page_text)
-        low_text = char_count < LOW_TEXT_THRESHOLD_CHARS
-        snippet = page_text[:300] if page_text else ""
-
-        is_empty = char_count == 0
-
-        extracted_results.append({
-            "page_number": page_num,
-            "text": page_text,
-            "char_count": char_count,
-            "low_text": low_text,
-            "is_empty": is_empty,
-            "snippet": snippet,
-        })
-
-    # Validate that entire document is not empty / scanned
-    total_chars = sum(p["char_count"] for p in extracted_results)
-    if total_chars == 0:
-        logger.warning(
-            "PDF document %d (%s) yielded 0 extractable characters. Scanned image or corrupted file.",
-            document_id,
-            storage_path,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The PDF contains no usable text. It may be a scanned image or corrupted document. A text-based PDF is required.",
-        )
-
-    return extracted_results
+    # 3. Extract pages using shared byte-based PyMuPDF engine
+    return extract_pages_from_bytes(
+        pdf_bytes,
+        source_label=f"document {document_id} ({storage_path})",
+    )
 
 
 def get_document_text_preview(
@@ -193,6 +212,12 @@ def get_document_text_preview(
     or full text if a specific page number is requested.
     """
     admin_client = get_supabase_admin_client()
+    if not admin_client:
+        logger.error("Supabase admin client unavailable for document text preview.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Storage service unavailable.",
+        )
     doc_res = admin_client.table("industry_documents").select("*").eq("document_id", document_id).limit(1).execute()
     if not doc_res.data:
         raise HTTPException(

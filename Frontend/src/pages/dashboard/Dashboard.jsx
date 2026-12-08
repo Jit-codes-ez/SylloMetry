@@ -1,160 +1,222 @@
-import React, { useState, useEffect, useRef } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
   AlertTriangle,
-  ArrowRight,
-  ArrowUpRight,
   BarChart3,
+  Calendar,
   CheckCircle2,
-  CircleCheck,
-  Code2,
+  ChevronLeft,
+  ChevronRight,
   FileText,
+  Layers,
   Loader2,
+  Play,
   RefreshCw,
   Sparkles,
-  Target,
+  Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
-import FileUpload from "@/components/FileUpload";
+import FileUpload, { getReadableFileSize } from "@/components/FileUpload";
 import { DashboardSkeleton } from "@/components/ClassicSkeleton";
 import { motion, AnimatePresence } from "motion/react";
 import CardGlare from "@/components/CardGlare";
+import {
+  uploadAcademicDocument,
+  listAcademicDocuments,
+  deleteAcademicDocument,
+} from "@/lib/apiClient";
 
-const CURRICULUM_STORAGE_KEY = "syllometry_curriculum_state";
+const PAGE_SIZE = 5;
+const LEGACY_CURRICULUM_STORAGE_KEY = "syllometry_curriculum_state";
 
-export function loadSavedCurriculum() {
-  try {
-    const raw = localStorage.getItem(CURRICULUM_STORAGE_KEY);
-    if (!raw) return { files: [], analysisComplete: false };
-    const parsed = JSON.parse(raw);
-    const files = Array.isArray(parsed?.files) ? parsed.files : [];
-    const validFiles = files.filter(
-      (f) => f && typeof f.name === "string" && f.name.trim().length > 0
-    );
-    return {
-      files: validFiles,
-      analysisComplete: Boolean(parsed?.analysisComplete && validFiles.length > 0),
-    };
-  } catch (err) {
-    console.error("Failed to read curriculum from localStorage", err);
-    return { files: [], analysisComplete: false };
-  }
-}
-
-export function persistCurriculum(files, isAnalyzed) {
-  try {
-    if (!files || files.length === 0) {
-      localStorage.removeItem(CURRICULUM_STORAGE_KEY);
-      return;
-    }
-    const cleanFiles = files.map((f, idx) => ({
-      id: f.id || `doc-${idx}-${Date.now()}`,
-      name: f.name || "Curriculum.pdf",
-      size: typeof f.size === "number" ? f.size : 0,
-      type: f.type || "application/pdf",
-      lastModified: f.lastModified || Date.now(),
-      progress: 100,
-    }));
-    const data = {
-      files: cleanFiles,
-      analysisComplete: Boolean(isAnalyzed),
-      updatedAt: new Date().toISOString(),
-    };
-    localStorage.setItem(CURRICULUM_STORAGE_KEY, JSON.stringify(data));
-  } catch (err) {
-    console.error("Failed to write curriculum to localStorage", err);
-  }
+function formatUploadedDate(isoString) {
+  if (!isoString) return "—";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export default function Dashboard({ isLoading = false }) {
-  const { user } = useAuth();
+  const { user, signOut } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  // Lazy-initialize curriculum and analysis state from localStorage
-  const [savedData] = useState(() => loadSavedCurriculum());
-  const [uploadedCurriculum, setUploadedCurriculum] = useState(() => savedData.files);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isWarningModalOpen, setIsWarningModalOpen] = useState(false);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [analysisComplete, setAnalysisComplete] = useState(() => savedData.analysisComplete);
-  const [countdown, setCountdown] = useState(4); // 4-second countdown
-  const [scanProgress, setScanProgress] = useState(0);
-  const [scanStep, setScanStep] = useState("Parsing document structure...");
+  const [documents, setDocuments] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [isLoadingDocs, setIsLoadingDocs] = useState(true);
+  const [docsError, setDocsError] = useState(null);
 
-  const timerRef = useRef(null);
-  const uploadedCurriculumRef = useRef(uploadedCurriculum);
+  const [topNotification, setTopNotification] = useState(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
+  const [deleteError, setDeleteError] = useState(null);
+
+  const [analysisTargetDoc, setAnalysisTargetDoc] = useState(null);
+  const [isWarningModalOpen, setIsWarningModalOpen] = useState(false);
+  const isUploadingRef = useRef(false);
+  const notificationIdRef = useRef(0);
+
+  // Auto-dismiss top success notification after 3.5 seconds (matching AdminDashboard)
+  useEffect(() => {
+    if (!topNotification) return;
+    const timer = setTimeout(() => {
+      setTopNotification(null);
+    }, 3500);
+    return () => clearTimeout(timer);
+  }, [topNotification]);
+
+  const handleAuthFailure = useCallback(
+    async (err) => {
+      if (err?.status === 401) {
+        try {
+          await signOut();
+        } catch {
+          // Ignore signOut cleanup errors on expired session
+        }
+        navigate("/signin", { replace: true });
+        return true;
+      }
+      return false;
+    },
+    [navigate, signOut]
+  );
+
+  const fetchDocuments = useCallback(
+    async (nextOffset = 0) => {
+      setIsLoadingDocs(true);
+      setDocsError(null);
+      try {
+        const res = await listAcademicDocuments({ limit: PAGE_SIZE, offset: nextOffset });
+        const items = Array.isArray(res?.documents) ? res.documents : [];
+        const total = typeof res?.total_count === "number" ? res.total_count : items.length;
+        setDocuments(items);
+        setTotalCount(total);
+        setOffset(nextOffset);
+      } catch (err) {
+        if (await handleAuthFailure(err)) return;
+        setDocsError(err?.message || "Failed to load uploaded academic documents.");
+      } finally {
+        setIsLoadingDocs(false);
+      }
+    },
+    [handleAuthFailure]
+  );
 
   useEffect(() => {
-    uploadedCurriculumRef.current = uploadedCurriculum;
-  }, [uploadedCurriculum]);
+    try {
+      localStorage.removeItem(LEGACY_CURRICULUM_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    const timerId = Promise.resolve().then(() => fetchDocuments(0));
+    void timerId;
+  }, [fetchDocuments]);
 
   // Handle ?new=true and ?warn=no_curriculum query params
   useEffect(() => {
-    if (searchParams.get("new") === "true") {
-      setUploadedCurriculum([]);
-      setAnalysisComplete(false);
-      setIsAnalyzing(false);
-      persistCurriculum([], false);
+    const isNew = searchParams.get("new") === "true";
+    const isWarn = searchParams.get("warn") === "no_curriculum";
+    if (!isNew && !isWarn) return;
+
+    Promise.resolve().then(() => {
+      if (isNew) {
+        setAnalysisTargetDoc(null);
+        setTopNotification(null);
+      } else if (isWarn) {
+        setIsWarningModalOpen(true);
+      }
       setSearchParams({}, { replace: true });
-    } else if (searchParams.get("warn") === "no_curriculum") {
-      setIsWarningModalOpen(true);
-      setSearchParams({}, { replace: true });
-    }
+    });
   }, [searchParams, setSearchParams]);
 
-  const handleAnalyzeCurriculum = () => {
-    setIsModalOpen(true);
-    setIsAnalyzing(true);
-    setAnalysisComplete(false);
-    setScanProgress(0);
-    setCountdown(4);
-    setScanStep("Parsing curriculum document...");
-
-    const filesToAnalyze = (uploadedCurriculumRef.current?.length > 0
-      ? uploadedCurriculumRef.current
-      : uploadedCurriculum) || [];
-
-    const totalDuration = 4000; // 4 seconds total
-    const interval = 100;
-    let elapsed = 0;
-
-    if (timerRef.current) clearInterval(timerRef.current);
-
-    timerRef.current = setInterval(() => {
-      elapsed += interval;
-      const progress = Math.min(100, Math.round((elapsed / totalDuration) * 100));
-      setScanProgress(progress);
-
-      const remainingSec = Math.max(0, Math.ceil((totalDuration - elapsed) / 1000));
-      setCountdown(remainingSec);
-
-      if (elapsed >= 1000 && elapsed < 2000) {
-        setScanStep("Extracting technical competencies & course topics...");
-      } else if (elapsed >= 2000 && elapsed < 3200) {
-        setScanStep("Benchmarking skills against industry hiring criteria...");
-      } else if (elapsed >= 3200 && elapsed < 4000) {
-        setScanStep("Finalizing readiness score & career roadmap...");
+  const handleUploadFile = async (file, uploadOptions = {}) => {
+    if (isUploadingRef.current) {
+      throw new Error("An upload is already in progress. Please wait.");
+    }
+    isUploadingRef.current = true;
+    setTopNotification(null);
+    setDeleteError(null);
+    try {
+      const res = await uploadAcademicDocument(file, uploadOptions);
+      if (uploadOptions?.signal?.aborted) {
+        return res;
       }
-
-      if (elapsed >= totalDuration) {
-        clearInterval(timerRef.current);
-        setIsAnalyzing(false);
-        setAnalysisComplete(true);
-        setScanStep("Analysis complete!");
-        persistCurriculum(filesToAnalyze, true);
-        // Do NOT redirect automatically. The user will click "View Analytics"
+      const uploaded = res?.document;
+      await fetchDocuments(0);
+      if (uploaded) {
+        notificationIdRef.current += 1;
+        setTopNotification({
+          id: notificationIdRef.current,
+          message: "File uploaded successfully",
+        });
       }
-    }, interval);
+      return res;
+    } catch (err) {
+      if (!err?.isAborted) {
+        await handleAuthFailure(err);
+      }
+      throw err;
+    } finally {
+      isUploadingRef.current = false;
+    }
   };
 
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, []);
+  const handleConfirmDelete = async (documentId) => {
+    if (!documentId || deletingId !== null) return;
+    setDeletingId(documentId);
+    setDeleteError(null);
+    try {
+      await deleteAcademicDocument(documentId);
+      setConfirmDeleteId(null);
+      if (analysisTargetDoc?.document_id === documentId) {
+        setAnalysisTargetDoc(null);
+      }
+      const nextOffset = documents.length <= 1 && offset > 0 ? Math.max(0, offset - PAGE_SIZE) : offset;
+      await fetchDocuments(nextOffset);
+      notificationIdRef.current += 1;
+      setTopNotification({
+        id: notificationIdRef.current,
+        message: "File deleted successfully",
+      });
+    } catch (err) {
+      if (await handleAuthFailure(err)) return;
+      setDeleteError(err?.message || "Failed to delete document.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleAnalyzeCurriculum = (doc) => {
+    if (!doc?.document_id || deletingId === doc.document_id) return;
+    setAnalysisTargetDoc(doc);
+  };
+
+  const isDocumentAnalysisComplete = (doc) =>
+    Boolean(
+      doc?.analysis_status === "completed" ||
+        doc?.is_analyzed === true ||
+        doc?.analysis_complete === true
+    );
+
+  const handleOpenAnalytics = (doc) => {
+    if (!doc?.document_id || deletingId === doc.document_id) return;
+    if (!isDocumentAnalysisComplete(doc)) return;
+    navigate(`/dashboard/analytics?documentId=${encodeURIComponent(doc.document_id)}`, {
+      state: {
+        documentId: doc.document_id,
+        documentName: doc.document_name,
+      },
+    });
+  };
 
   if (isLoading) {
     return <DashboardSkeleton theme="syllometry" shimmer={true} />;
@@ -166,8 +228,38 @@ export default function Dashboard({ isLoading = false }) {
     user?.email?.split("@")[0] ||
     "Scholar";
 
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const hasPrevious = offset > 0;
+  const hasNext = offset + documents.length < totalCount;
+  const rangeStart = totalCount === 0 ? 0 : offset + 1;
+  const rangeEnd = Math.min(offset + documents.length, totalCount);
+
   return (
     <div className="min-h-screen bg-[#FFFBF1] text-[#850E35] pt-24 pb-16">
+      {/* Top Floating Notification (Matches AdminDashboard auto-dismiss pill) */}
+      <AnimatePresence>
+        {topNotification && (
+          <div className="fixed top-24 inset-x-0 flex justify-center z-[100] pointer-events-none px-4">
+            <motion.div
+              key={topNotification.id}
+              initial={{ opacity: 0, y: -20, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -20, scale: 0.95 }}
+              transition={{ duration: 0.35, ease: "easeOut" }}
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2.5 px-5 py-2.5 rounded-full bg-emerald-950/95 border border-emerald-500/60 text-emerald-100 shadow-2xl backdrop-blur-md text-xs sm:text-sm font-semibold tracking-wide pointer-events-auto"
+            >
+              <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
+              <span className="truncate max-w-sm sm:max-w-md">
+                {topNotification.message}
+              </span>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
       <div className="mx-auto max-w-[1450px] px-4 py-7 sm:px-6 lg:px-8 lg:py-9">
 
         {/* =========================================================
@@ -182,8 +274,8 @@ export default function Dashboard({ isLoading = false }) {
                 Welcome to SylloMetry, {userName}.
               </h1>
               <p className="mt-2 max-w-xl text-xs sm:text-sm leading-relaxed text-[#850E35]/65">
-                Upload your university curriculum to benchmark your skills, uncover gaps,
-                and generate a personalized career roadmap.
+                Upload your university curriculum PDF to store it in your workspace, inspect
+                document metadata, and prepare it for skill gap analysis.
               </p>
             </div>
           </CardGlare>
@@ -205,293 +297,247 @@ export default function Dashboard({ isLoading = false }) {
                       Upload Your Academic Curriculum
                     </h2>
                     <p className="mt-1 text-xs text-[#850E35]/60 max-w-2xl leading-relaxed">
-                      Upload your university syllabus, degree course outline, or technical transcript.
-                      SylloMetry’s AI parses your course content and benchmarks your skill readiness
-                      against real-time industry hiring standards.
+                      Upload a university syllabus or course outline as a PDF (max 5MB, up to 80 pages).
+                      Uploaded PDFs are saved securely to your account.
                     </p>
                   </div>
                 </div>
               </div>
-
-              {analysisComplete && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold self-start">
-                  <CircleCheck size={14} />
-                  <span>Syllabus Analyzed</span>
-                </span>
-              )}
             </div>
 
             {/* File Upload Component */}
             <FileUpload
-              hint="Supported formats: PDF, DOCX, DOC, TXT (Max 5MB)"
-              accept=".pdf,.doc,.docx,.txt,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+              hint="Supported format: PDF only (Max 5MB)"
+              accept=".pdf,application/pdf"
               allowsMultiple={false}
               maxFiles={1}
               maxSize={5 * 1024 * 1024}
-              initialFiles={uploadedCurriculum}
-              onFilesChange={(files) => {
-                setUploadedCurriculum(files);
-                if (!files || files.length === 0) {
-                  setAnalysisComplete(false);
-                  setIsAnalyzing(false);
-                  persistCurriculum([], false);
-                } else {
-                  setAnalysisComplete(false);
-                  setIsAnalyzing(false);
-                  persistCurriculum(files, false);
-                }
-              }}
+              clearOnUploadSuccess={true}
+              onUploadFile={handleUploadFile}
             />
+          </div>
+        </section>
 
-            {/* Analyze Trigger Bar */}
-            {uploadedCurriculum.length > 0 && (
-              <div className="mt-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-5 border-t border-[#850E35]/10 animate-in fade-in duration-300">
-                <div className="flex items-center gap-2 text-xs text-[#850E35]/70">
-                  <span className="flex h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                  <span className="font-medium">
-                    Curriculum uploaded ({uploadedCurriculum[0]?.name || "Document"}) • Ready for AI analysis
-                  </span>
+        {/* =========================================================
+            SAVED ACADEMIC DOCUMENTS LIST
+        ========================================================== */}
+        <section id="academic-documents-list" className="mb-8">
+          <div className="rounded-3xl border border-[#850E35]/15 bg-white p-6 sm:p-8 shadow-sm">
+            <div className="mb-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-[#850E35]">
+                  Saved Academic Documents
+                </h2>
+                <p className="mt-0.5 text-xs text-[#850E35]/60">
+                  {totalCount > 0
+                    ? `Showing ${rangeStart}–${rangeEnd} of ${totalCount} uploaded ${
+                        totalCount === 1 ? "syllabus" : "syllabi"
+                      }`
+                    : "Your persisted syllabus PDFs will appear here."}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => fetchDocuments(offset)}
+                disabled={isLoadingDocs}
+                className="inline-flex items-center gap-1.5 self-start sm:self-auto rounded-xl border border-[#850E35]/20 bg-[#FFFBF1] px-3.5 py-2 text-xs font-semibold text-[#850E35] transition hover:bg-[#FFF5E4] disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={13} className={isLoadingDocs ? "animate-spin" : ""} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {docsError && (
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50/70 px-4 py-3 text-xs font-medium text-red-700">
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>{docsError}</span>
+              </div>
+            )}
+
+            {deleteError && (
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50/70 px-4 py-3 text-xs font-medium text-red-700">
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            {isLoadingDocs ? (
+              <div className="flex items-center justify-center gap-2.5 py-10 text-xs font-semibold text-[#850E35]/70">
+                <Loader2 size={18} className="animate-spin text-[#850E35]" />
+                <span>Loading your academic documents...</span>
+              </div>
+            ) : documents.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[#850E35]/20 bg-[#FFFBF1]/60 px-6 py-10 text-center">
+                <FileText size={26} className="mx-auto mb-2.5 text-[#850E35]/40" />
+                <p className="text-sm font-semibold text-[#850E35]">
+                  No academic syllabus uploaded yet
+                </p>
+                <p className="mt-1 text-xs text-[#850E35]/60">
+                  Upload a PDF syllabus above to save it to your account.
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-[#850E35]/10 rounded-2xl border border-[#850E35]/12 overflow-hidden">
+                {documents.map((doc) => {
+                  const isConfirmingDelete = confirmDeleteId === doc.document_id;
+                  const isDeleting = deletingId === doc.document_id;
+                  const isAnalyzed = isDocumentAnalysisComplete(doc);
+
+                  return (
+                    <li
+                      key={doc.document_id}
+                      className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4 bg-white transition-colors hover:bg-[#FFFBF1]/60"
+                    >
+                      <div className="flex flex-1 items-start gap-3 text-left min-w-0">
+                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#850E35]/15 bg-[#FFF5E4]/60 text-[#850E35]">
+                          <FileText size={16} />
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-[#1E040D]">
+                            {doc.document_name}
+                          </p>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#850E35]/70">
+                            <span className="inline-flex items-center gap-1">
+                              <Layers size={12} />
+                              {typeof doc.page_count === "number"
+                                ? `${doc.page_count} ${doc.page_count === 1 ? "page" : "pages"}`
+                                : "Pages: —"}
+                            </span>
+                            <span>{getReadableFileSize(doc.file_size_bytes || 0)}</span>
+                            <span className="inline-flex items-center gap-1">
+                              <Calendar size={12} />
+                              {formatUploadedDate(doc.created_at)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+                        {isConfirmingDelete ? (
+                          <div className="flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1.5">
+                            <span className="text-[11px] font-semibold text-red-700 mr-1">
+                              Delete?
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmDelete(doc.document_id)}
+                              disabled={isDeleting}
+                              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-700 disabled:opacity-60 cursor-pointer"
+                            >
+                              {isDeleting && <Loader2 size={11} className="animate-spin" />}
+                              <span>Confirm</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              disabled={isDeleting}
+                              className="rounded-lg px-2 py-1 text-[11px] font-semibold text-[#850E35]/70 hover:bg-white cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleAnalyzeCurriculum(doc)}
+                              disabled={deletingId !== null}
+                              className="rounded-xl border border-transparent p-2 text-[#850E35]/50 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 cursor-pointer"
+                              title={`Analyze ${doc.document_name}`}
+                              aria-label={`Analyze ${doc.document_name}`}
+                            >
+                              <Play size={13} />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAnalytics(doc)}
+                              disabled={!isAnalyzed || deletingId !== null}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#850E35]/20 bg-[#FFF5E4]/70 px-3.5 py-2 text-xs font-semibold text-[#850E35] transition hover:bg-[#FFF5E4] active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                              title={
+                                isAnalyzed
+                                  ? `Analytics`
+                                  : "Analyze this curriculum first to unlock analytics"
+                              }
+                              aria-label={`Analytics for ${doc.document_name}`}
+                            >
+                              <BarChart3 size={13} />
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setConfirmDeleteId(doc.document_id);
+                              }}
+                              disabled={deletingId !== null}
+                              className="rounded-xl border border-transparent p-2 text-[#850E35]/50 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 cursor-pointer"
+                              title={`Delete ${doc.document_name}`}
+                              aria-label={`Delete ${doc.document_name}`}
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {/* Backend Pagination Controls */}
+            {totalCount > 0 && (
+              <div className="mt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-4 border-t border-[#850E35]/10">
+                <p className="text-xs font-medium text-[#850E35]/65">
+                  Page {currentPage} of {totalPages}
+                </p>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fetchDocuments(Math.max(0, offset - PAGE_SIZE))}
+                    disabled={!hasPrevious || isLoadingDocs}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#850E35]/20 bg-white px-3.5 py-2 text-xs font-semibold text-[#850E35] transition hover:bg-[#FFF5E4] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <ChevronLeft size={14} />
+                    <span>Previous</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => fetchDocuments(offset + PAGE_SIZE)}
+                    disabled={!hasNext || isLoadingDocs}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[#850E35]/20 bg-white px-3.5 py-2 text-xs font-semibold text-[#850E35] transition hover:bg-[#FFF5E4] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <span>Next</span>
+                    <ChevronRight size={14} />
+                  </button>
                 </div>
-
-                <button
-                  type="button"
-                  id="analyze-curriculum-btn"
-                  onClick={handleAnalyzeCurriculum}
-                  disabled={isAnalyzing}
-                  className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#850E35] px-6 py-3.5 text-xs font-bold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-[#6e092c] active:translate-y-0 disabled:opacity-60 cursor-pointer"
-                >
-                  {isAnalyzing ? (
-                    <>
-                      <Loader2 size={16} className="animate-spin text-white" />
-                      <span>Analyzing Curriculum...</span>
-                    </>
-                  ) : analysisComplete ? (
-                    <>
-                      <CircleCheck size={16} />
-                      <span>Re-Analyze Curriculum</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles size={16} />
-                      <span>Analyze My Curriculum</span>
-                    </>
-                  )}
-                </button>
               </div>
             )}
           </div>
         </section>
 
-        {/* =========================================================
-            POST-ANALYSIS SUCCESS CARD (Shown after modal is closed)
-        ========================================================== */}
-        {analysisComplete && !isAnalyzing && (
-          <section className="mb-8 rounded-3xl border border-emerald-500/25 bg-emerald-50/50 p-6 sm:p-8 animate-in fade-in duration-400">
-            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-              <div className="flex items-start gap-4">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-emerald-600 text-white shadow-xs">
-                  <CircleCheck size={24} />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-lg font-bold text-emerald-950">
-                      Curriculum Analysis Ready!
-                    </h3>
-                  </div>
-                  <p className="mt-1 text-xs text-emerald-800/80 max-w-xl leading-relaxed">
-                    Your course outline has been successfully benchmarked against industry standards.
-                    Your skill profile, priority gaps, career readiness score, and simulation lab are
-                    ready in your dedicated analytics dashboard.
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3 shrink-0">
-                <Link
-                  to="/dashboard/analytics"
-                  className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-[#850E35] text-white text-xs font-bold shadow-md hover:bg-[#6e092c] transition-all cursor-pointer"
-                >
-                  <BarChart3 size={16} />
-                  <span>Open Full Analytics</span>
-                  <ArrowRight size={14} />
-                </Link>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUploadedCurriculum([]);
-                    setAnalysisComplete(false);
-                    setIsAnalyzing(false);
-                    persistCurriculum([], false);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-3 rounded-xl border border-[#850E35]/20 bg-white text-[#850E35] text-xs font-bold hover:bg-[#FFF5E4] transition-all cursor-pointer"
-                >
-                  <RefreshCw size={13} />
-                  <span>Upload Another</span>
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
-
       </div>
 
       {/* =========================================================
-          ANALYSIS MODAL (Countdown + Round Load Animation + Success State)
+          ANALYSIS STAGE NOTICE MODAL (Real Analysis Pending Next Stage)
       ========================================================== */}
       <AnimatePresence>
-        {isModalOpen && (
+        {analysisTargetDoc && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            {/* Backdrop */}
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => {
-                if (!isAnalyzing) setIsModalOpen(false);
-              }}
+              onClick={() => setAnalysisTargetDoc(null)}
               className="fixed inset-0 bg-black/50 backdrop-blur-xs"
             />
 
-            {/* Modal Card */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              transition={{ duration: 0.2 }}
-              className="relative w-full max-w-md rounded-3xl bg-white p-6 sm:p-8 shadow-2xl border border-[#850E35]/15 z-10 overflow-hidden"
-            >
-              {/* Close Button (Only active when not analyzing) */}
-              {!isAnalyzing && (
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="absolute right-5 top-5 p-1.5 rounded-xl text-[#850E35]/60 hover:text-[#850E35] hover:bg-[#FFF5E4] transition-colors cursor-pointer"
-                  aria-label="Close modal"
-                >
-                  <X size={18} />
-                </button>
-              )}
-
-              {/* 1. ANALYZING / COUNTDOWN STATE */}
-              {isAnalyzing && (
-                <div className="text-center py-2">
-
-                  <h3 className="text-xl font-bold text-[#850E35]">
-                    Analyzing Your Curriculum
-                  </h3>
-
-                  <p className="mt-1 text-xs text-[#850E35]/60 max-w-xs mx-auto">
-                    Benchmarking course topics against industry competencies.
-                  </p>
-
-                  {/* Circular Countdown Progress Ring */}
-                  <div className="relative mx-auto my-6 flex h-32 w-32 items-center justify-center">
-                    <svg className="h-full w-full -rotate-90 transform" viewBox="0 0 120 120">
-                      {/* Background Ring */}
-                      <circle
-                        cx="60"
-                        cy="60"
-                        r="50"
-                        stroke="#FFF5E4"
-                        strokeWidth="8"
-                        fill="none"
-                      />
-                      {/* Animated Progress Ring */}
-                      <circle
-                        cx="60"
-                        cy="60"
-                        r="50"
-                        stroke="#850E35"
-                        strokeWidth="8"
-                        strokeLinecap="round"
-                        fill="none"
-                        strokeDasharray={2 * Math.PI * 50}
-                        strokeDashoffset={2 * Math.PI * 50 * (1 - scanProgress / 100)}
-                        className="transition-all duration-150 ease-linear"
-                      />
-                    </svg>
-
-                    {/* Center Countdown Display */}
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                      <span className="text-3xl font-extrabold text-[#850E35] tracking-tight">
-                        {countdown}s
-                      </span>
-                      <span className="text-[9px] font-bold uppercase tracking-wider text-[#850E35]/50">
-                        Estimated
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Step status and percentage */}
-                  <div className="space-y-1">
-                    <p className="text-xs font-bold text-[#850E35] min-h-[1.25rem]">
-                      {scanStep}
-                    </p>
-                    <p className="text-[11px] font-semibold text-[#850E35]/50">
-                      {scanProgress}% Completed
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {/* 2. SUCCESS STATE (Displays after completion, does NOT auto-redirect) */}
-              {analysisComplete && !isAnalyzing && (
-                <div className="text-center py-2 animate-in fade-in zoom-in-95 duration-300">
-                  <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 shadow-xs">
-                    <CheckCircle2 size={34} />
-                  </div>
-
-                  <h3 className="text-2xl font-bold tracking-tight text-[#850E35] mt-5 mb-6 flex flex-wrap justify-center gap-2">
-                    Curriculum Analyzed!
-                  </h3>
-
-                  {/* Quick Summary Chips
-                  <div className="mt-5 mb-6 flex flex-wrap justify-center gap-2">
-                  </div> */}
-
-                  {/* Button to see analytics (Redirects to Analytics.jsx) */}
-                  <div className="space-y-2">
-                    <Link
-                      to="/dashboard/analytics"
-                      className="w-full flex items-center justify-center gap-2 py-3.5 px-6 rounded-xl bg-[#850E35] text-white text-sm font-bold shadow-md hover:bg-[#6e092c] transition-all cursor-pointer"
-                    >
-                      <BarChart3 size={17} />
-                      <span>View Analytics</span>
-                      <ArrowRight size={15} />
-                    </Link>
-
-                    <button
-                      type="button"
-                      onClick={() => setIsModalOpen(false)}
-                      className="w-full py-2 text-xs font-semibold text-[#850E35]/60 hover:text-[#850E35] transition-colors cursor-pointer"
-                    >
-                      Close & Stay on Dashboard
-                    </button>
-                  </div>
-                </div>
-              )}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* =========================================================
-          WARNING MODAL: Curriculum Analysis Required
-      ========================================================== */}
-      <AnimatePresence>
-        {isWarningModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            {/* Backdrop */}
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setIsWarningModalOpen(false)}
-              className="fixed inset-0 bg-black/50 backdrop-blur-xs"
-            />
-
-            {/* Modal Card */}
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -499,32 +545,37 @@ export default function Dashboard({ isLoading = false }) {
               transition={{ duration: 0.2 }}
               className="relative w-full max-w-md rounded-3xl bg-white p-6 sm:p-8 shadow-2xl border border-[#850E35]/15 z-10 overflow-hidden text-center"
             >
-              {/* Close Button */}
               <button
                 type="button"
-                onClick={() => setIsWarningModalOpen(false)}
+                onClick={() => setAnalysisTargetDoc(null)}
                 className="absolute right-5 top-5 p-1.5 rounded-xl text-[#850E35]/60 hover:text-[#850E35] hover:bg-[#FFF5E4] transition-colors cursor-pointer"
                 aria-label="Close modal"
               >
                 <X size={18} />
               </button>
 
-              {/* Warning Icon Badge */}
-              <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 shadow-xs">
-                <AlertTriangle size={32} />
+              <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFF5E4] border border-[#850E35]/15 text-[#850E35] shadow-xs">
+                <Sparkles size={26} />
               </div>
 
-              {/* Heading */}
               <h3 className="text-xl font-bold tracking-tight text-[#850E35]">
-                Curriculum Analysis Required
+                Document Ready for Analysis
               </h3>
 
-              {/* Dynamic Description */}
-              <p className="mt-2 text-xs sm:text-sm text-[#850E35]/70 leading-relaxed max-w-sm mx-auto">
-                {uploadedCurriculum.length > 0
-                  ? "Your curriculum document has been uploaded but has not been analyzed yet. Please run AI analysis to unlock your skill readiness and deep analytics."
-                  : "Analytics are only available after uploading and analyzing your academic syllabus or course outline with SylloMetry's AI."}
+              <p className="mt-2 text-xs sm:text-sm text-[#850E35]/75 leading-relaxed">
+                <strong>{analysisTargetDoc.document_name}</strong> (Document ID #{analysisTargetDoc.document_id}
+                {typeof analysisTargetDoc.page_count === "number" ? `, ${analysisTargetDoc.page_count} pages` : ""})
+                is saved in your account. Automated syllabus skill extraction and benchmarking
+                will be connected in the next implementation stage.
               </p>
+
+              <button
+                type="button"
+                onClick={() => setAnalysisTargetDoc(null)}
+                className="mt-6 w-full rounded-xl bg-[#850E35] py-3 text-xs font-bold text-white shadow-sm hover:bg-[#6e092c] transition-colors cursor-pointer"
+              >
+                Close
+              </button>
             </motion.div>
           </div>
         )}
@@ -536,7 +587,6 @@ export default function Dashboard({ isLoading = false }) {
       <AnimatePresence>
         {isWarningModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            {/* Backdrop */}
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -545,7 +595,6 @@ export default function Dashboard({ isLoading = false }) {
               className="fixed inset-0 bg-black/50 backdrop-blur-xs"
             />
 
-            {/* Modal Card */}
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
@@ -553,7 +602,6 @@ export default function Dashboard({ isLoading = false }) {
               transition={{ duration: 0.2 }}
               className="relative w-full max-w-md rounded-3xl bg-white p-6 sm:p-8 shadow-2xl border border-[#850E35]/15 z-10 overflow-hidden text-center"
             >
-              {/* Close Button */}
               <button
                 type="button"
                 onClick={() => setIsWarningModalOpen(false)}
@@ -563,21 +611,16 @@ export default function Dashboard({ isLoading = false }) {
                 <X size={18} />
               </button>
 
-              {/* Warning Icon Badge */}
               <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-50 border border-amber-200 text-amber-600 shadow-xs">
                 <AlertTriangle size={32} />
               </div>
 
-              {/* Heading */}
               <h3 className="text-xl font-bold tracking-tight text-[#850E35]">
                 Curriculum Analysis Required
               </h3>
 
-              {/* Dynamic Description */}
               <p className="mt-2 text-xs sm:text-sm text-[#850E35]/70 leading-relaxed max-w-sm mx-auto">
-                {uploadedCurriculum.length > 0
-                  ? "Your curriculum document has been uploaded but has not been analyzed yet. Please run AI analysis to unlock your skill readiness and deep analytics."
-                  : "Analytics are only available after uploading and analyzing your academic syllabus or course outline with SylloMetry's AI."}
+                Analytics are only available after uploading and analyzing your academic syllabus PDF.
               </p>
             </motion.div>
           </div>

@@ -55,6 +55,10 @@ class Settings(BaseSettings):
         default="Industry_Docs",
         description="Name of the private Supabase Storage bucket for industry documents",
     )
+    SUPABASE_ACADEMIC_BUCKET: str = Field(
+        default="Academic_Docs",
+        description="Name of the private Supabase Storage bucket for academic syllabus documents",
+    )
 
     # Gemini LLM Configuration
     GEMINI_API_KEY: Optional[str] = Field(

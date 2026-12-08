@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.routes.signup import router as signup_router
 from app.routes.login import router as login_router
 from app.routes.admin import router as admin_router
+from app.routes.academic import router as academic_router
 
 # Configure structured logging
 logging.basicConfig(
@@ -83,4 +84,5 @@ def health_check():
 app.include_router(signup_router)
 app.include_router(login_router)
 app.include_router(admin_router)
+app.include_router(academic_router)
 

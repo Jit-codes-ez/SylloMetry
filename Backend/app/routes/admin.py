@@ -61,9 +61,16 @@ from app.schemas.industry_review import (
     UpdateEvidenceRequest,
     UpdateSkillRequest,
 )
+from app.schemas.job_descriptions import (
+    JobDescriptionDeleteResponse,
+    JobDescriptionDownloadResponse,
+    JobDescriptionListResponse,
+    JobDescriptionUploadResponse,
+)
 from app.services.admin_service import AdminService
 from app.services.industry_storage_service import IndustryStorageService
 from app.services.industry_document_service import IndustryDocumentService
+from app.services.job_description_service import JobDescriptionService
 from app.core.llm_models import (
     get_extraction_method_for_model,
     get_supported_models,
@@ -118,6 +125,11 @@ def get_industry_review_service() -> IndustryReviewService:
 def get_industry_approval_service() -> IndustryApprovalService:
     """Dependency provider for IndustryApprovalService."""
     return IndustryApprovalService()
+
+
+def get_job_description_service() -> JobDescriptionService:
+    """Dependency provider for JobDescriptionService."""
+    return JobDescriptionService()
 
 
 # ==============================================================================
@@ -1126,6 +1138,110 @@ async def get_document_pdf_url(
     if not pdf_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF storage file not found.")
     return {"document_id": document_id, "pdf_url": pdf_url}
+
+
+# ==============================================================================
+# Endpoint 34: Upload Job Description PDF (Dedicated JD Workflow)
+# POST /api/admin/job-descriptions
+# ==============================================================================
+@router.post(
+    "/job-descriptions",
+    response_model=JobDescriptionUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {
+            "model": JobDescriptionUploadResponse,
+            "description": "Duplicate content_hash detected for the same normalized employer unless confirm_duplicate=true",
+        }
+    },
+    summary="Upload & Register Job Description PDF",
+    description=(
+        "Extracts employer_name and job_title from the uploaded filename "
+        "(Company Name--Job Title.pdf), validates the PDF (max 5 MiB, <= 80 pages, "
+        "extractable text), stores it under Industry_Docs/job_description/, and records "
+        "metadata exclusively in public.job_descriptions."
+    ),
+)
+async def upload_job_description_endpoint(
+    file: UploadFile = File(..., description="Job description PDF named 'Company Name--Job Title.pdf' (max 5 MiB, <= 80 pages)"),
+    confirm_duplicate: bool = Form(False, description="Allow storing another copy when same employer + content_hash matches"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+):
+    return await jd_service.upload_job_description(
+        file=file,
+        confirm_duplicate=confirm_duplicate,
+        current_admin=current_admin,
+    )
+
+
+# ==============================================================================
+# Endpoint 35: List Job Descriptions (Paginated & Searchable)
+# GET /api/admin/job-descriptions
+# ==============================================================================
+@router.get(
+    "/job-descriptions",
+    response_model=JobDescriptionListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List Job Descriptions",
+    description="Returns paginated job description metadata ordered newest-first, with optional search.",
+)
+async def list_job_descriptions_endpoint(
+    page: int = Query(1, ge=1, description="1-based page number"),
+    page_size: int = Query(20, ge=1, description="Number of records per page"),
+    search: Optional[str] = Query(None, description="Optional search term for employer_name or job_title"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> JobDescriptionListResponse:
+    return jd_service.list_job_descriptions(
+        page=page,
+        page_size=page_size,
+        search=search,
+    )
+
+
+# ==============================================================================
+# Endpoint 36: Get 60-Second Signed Download URL for Job Description PDF
+# GET /api/admin/job-descriptions/{job_description_id}/download
+# ==============================================================================
+@router.get(
+    "/job-descriptions/{job_description_id}/download",
+    response_model=JobDescriptionDownloadResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get Signed Download URL for Job Description PDF",
+    description="Generates a 60-second temporary signed download URL from private Industry_Docs storage.",
+)
+async def download_job_description_endpoint(
+    job_description_id: int,
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> JobDescriptionDownloadResponse:
+    return jd_service.get_download_url(
+        job_description_id=job_description_id,
+        current_admin=current_admin,
+    )
+
+
+# ==============================================================================
+# Endpoint 37: Delete Job Description PDF & Metadata
+# DELETE /api/admin/job-descriptions/{job_description_id}
+# ==============================================================================
+@router.delete(
+    "/job-descriptions/{job_description_id}",
+    response_model=JobDescriptionDeleteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete Job Description",
+    description="Deletes the associated PDF from Industry_Docs/job_description/ and removes the job_descriptions record.",
+)
+async def delete_job_description_endpoint(
+    job_description_id: int,
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> JobDescriptionDeleteResponse:
+    return jd_service.delete_job_description(
+        job_description_id=job_description_id,
+        current_admin=current_admin,
+    )
 
 
 

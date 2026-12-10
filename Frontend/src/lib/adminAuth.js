@@ -888,3 +888,141 @@ export async function getDocumentExtractionStatus(documentId) {
   return data;
 }
 
+/**
+ * 20. Upload and register a Job Description PDF via the dedicated JD endpoint.
+ * Employer Name and Job Title are extracted on the backend from the filename
+ * convention: `Company Name--Job Title.pdf`.
+ * POST /api/admin/job-descriptions
+ */
+export async function uploadJobDescription(file, confirmDuplicate = false) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('confirm_duplicate', String(Boolean(confirmDuplicate)));
+
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetch(`${API_BASE}/api/admin/job-descriptions`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (response.status === 409 && data?.duplicate_warning) {
+    return {
+      ...data,
+      status: 409,
+      duplicate_warning: true,
+    };
+  }
+
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to upload job description.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    err.errorType = data.error_type || null;
+    err.errorCode = data.error_code || null;
+    err.data = data;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 21. List Job Descriptions with pagination and optional search.
+ * GET /api/admin/job-descriptions
+ */
+export async function listJobDescriptions({ page = 1, pageSize = 10, search = '' } = {}) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  const trimmedSearch = (search || '').trim();
+  if (trimmedSearch) {
+    params.append('search', trimmedSearch);
+  }
+
+  const response = await fetch(`${API_BASE}/api/admin/job-descriptions?${params.toString()}`, {
+    headers,
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to list job descriptions.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 22. Request a 60-second temporary signed download URL for a Job Description PDF.
+ * GET /api/admin/job-descriptions/{job_description_id}/download
+ */
+export async function getJobDescriptionDownloadUrl(jobDescriptionId) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}/download`,
+    { headers }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to generate download URL.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data.signed_url;
+}
+
+/**
+ * 23. Delete a Job Description record and its associated Storage object.
+ * DELETE /api/admin/job-descriptions/{job_description_id}
+ */
+export async function deleteJobDescription(jobDescriptionId) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}`,
+    {
+      method: 'DELETE',
+      headers,
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to delete job description.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+

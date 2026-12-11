@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,11 +13,13 @@ from fastapi.responses import JSONResponse
 from app.core.config import settings
 from app.core.supabase import get_supabase_admin_client
 from app.schemas.admin import SafeAdmin
+from app.schemas.industry_documents import PagePreviewItem
 from app.schemas.job_descriptions import (
     JobDescriptionDeleteResponse,
     JobDescriptionDownloadResponse,
     JobDescriptionItem,
     JobDescriptionListResponse,
+    JobDescriptionTextPreviewResponse,
     JobDescriptionUploadResponse,
 )
 from app.services.industry_storage_service import (
@@ -144,7 +147,125 @@ class JobDescriptionService:
         return job_description_id
 
     @staticmethod
-    def _to_item(row: Dict[str, Any]) -> JobDescriptionItem:
+    def _validate_jd_storage_path(storage_path: Optional[str], job_description_id: int) -> str:
+        """Verifies storage_path strictly targets `job_description/{filename}` inside `Industry_Docs`."""
+        clean_path = (storage_path or "").strip()
+        if (
+            not clean_path
+            or ".." in clean_path
+            or "\\" in clean_path
+            or not clean_path.startswith(f"{JD_STORAGE_FOLDER}/")
+            or len(clean_path) <= len(JD_STORAGE_FOLDER) + 1
+        ):
+            logger.error(
+                "Invalid JD storage_path '%s' for job_description_id=%d.",
+                clean_path,
+                job_description_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid job description storage path.",
+            )
+        return clean_path
+
+    def get_job_description_item(self, job_description_id: int) -> JobDescriptionItem:
+        """Retrieves and validates a Job Description metadata record from `public.job_descriptions`."""
+        admin_client = self._get_admin_client()
+        row = self._fetch_jd_row(admin_client, job_description_id)
+        item = self._to_item(row)
+        self._validate_jd_storage_path(item.storage_path, item.job_description_id)
+        return item
+
+    def extract_jd_pages(self, job_description_id: int) -> List[Dict[str, Any]]:
+        """
+        Retrieves the original Job Description PDF bytes from `Industry_Docs/job_description/`
+        using `public.job_descriptions` metadata and delegates extraction to `extract_pages_from_bytes()`.
+        Never queries `industry_documents`.
+        """
+        admin_client = self._get_admin_client()
+        row = self._fetch_jd_row(admin_client, job_description_id)
+        item = self._to_item(row)
+        clean_path = self._validate_jd_storage_path(item.storage_path, item.job_description_id)
+
+        try:
+            pdf_bytes = admin_client.storage.from_(self.bucket_name).download(clean_path)
+        except Exception as e:
+            logger.error(
+                "Failed to download JD PDF '%s' from bucket '%s': %s",
+                clean_path,
+                self.bucket_name,
+                str(e),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to retrieve job description file from storage.",
+            )
+
+        if not pdf_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Downloaded job description PDF is empty.",
+            )
+
+        return extract_pages_from_bytes(
+            pdf_bytes,
+            source_label=f"job_description {item.job_description_id} ({clean_path})",
+        )
+
+    def get_text_preview(
+        self,
+        job_description_id: int,
+        page: Optional[int] = None,
+    ) -> JobDescriptionTextPreviewResponse:
+        """
+        Extracts clean page-wise text and page numbers for a stored Job Description PDF
+        without calling any LLM.
+        """
+        item = self.get_job_description_item(job_description_id)
+        pages_data = self.extract_jd_pages(job_description_id)
+        total_pages = len(pages_data)
+
+        single_page_item: Optional[PagePreviewItem] = None
+        if page is not None:
+            if page < 1 or page > total_pages:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid page number {page}. Document has {total_pages} pages.",
+                )
+            target = pages_data[page - 1]
+            single_page_item = PagePreviewItem(
+                page_number=target["page_number"],
+                char_count=target["char_count"],
+                snippet=target["snippet"],
+                low_text=target["low_text"],
+                page_text=target["text"],
+            )
+
+        page_items = [
+            PagePreviewItem(
+                page_number=p["page_number"],
+                char_count=p["char_count"],
+                snippet=p["snippet"],
+                low_text=p["low_text"],
+                page_text=p["text"],
+            )
+            for p in pages_data
+        ]
+
+        return JobDescriptionTextPreviewResponse(
+            success=True,
+            job_description_id=item.job_description_id,
+            employer_name=item.employer_name,
+            job_title=item.job_title,
+            original_filename=item.original_filename,
+            storage_path=item.storage_path,
+            total_pages=total_pages,
+            pages=page_items,
+            single_page=single_page_item,
+        )
+
+    @staticmethod
+    def _to_item(row: Dict[str, Any], upload_date: Optional[str] = None) -> JobDescriptionItem:
         return JobDescriptionItem(
             job_description_id=int(row["job_description_id"]),
             employer_name=str(row["employer_name"]),
@@ -153,7 +274,29 @@ class JobDescriptionService:
             original_filename=str(row["original_filename"]),
             file_size=int(row["file_size"]),
             content_hash=str(row["content_hash"]),
+            upload_date=upload_date if upload_date is not None else row.get("upload_date"),
         )
+
+    def _get_storage_upload_dates_map(self, admin_client) -> Dict[str, str]:
+        """
+        Fetches paginated object metadata from `Industry_Docs/job_description/` and maps
+        `storage_path -> created_at/updated_at` without modifying the 7-column DB table.
+        """
+        try:
+            storage = admin_client.storage.from_(self.bucket_name)
+            raw_items = IndustryStorageService().list_category_objects(storage, JD_STORAGE_FOLDER)
+            date_map: Dict[str, str] = {}
+            for raw in raw_items:
+                if not isinstance(raw, dict):
+                    continue
+                name = raw.get("name")
+                created_at = raw.get("created_at") or raw.get("updated_at")
+                if name and created_at:
+                    date_map[f"{JD_STORAGE_FOLDER}/{name}"] = str(created_at)
+            return date_map
+        except Exception as e:
+            logger.warning("Could not fetch JD Storage upload timestamps: %s", str(e))
+            return {}
 
     def _fetch_jd_row(self, admin_client, job_description_id: int) -> Dict[str, Any]:
         jd_id = self._validate_positive_id(job_description_id)
@@ -401,7 +544,7 @@ class JobDescriptionService:
                 detail="Failed to register job description metadata.",
             )
 
-        item = self._to_item(created_row)
+        item = self._to_item(created_row, upload_date=datetime.now(timezone.utc).isoformat())
         logger.info(
             "AUDIT: Admin id=%s email=%s action=jd_upload job_description_id=%d path=%s size=%d hash=%s",
             current_admin.id,
@@ -463,10 +606,14 @@ class JobDescriptionService:
             )
 
         total_pages = max(1, math.ceil(total_count / safe_page_size)) if total_count > 0 else 1
+        upload_dates_map = self._get_storage_upload_dates_map(admin_client) if rows else {}
 
         return JobDescriptionListResponse(
             success=True,
-            job_descriptions=[self._to_item(r) for r in rows],
+            job_descriptions=[
+                self._to_item(r, upload_date=upload_dates_map.get(r.get("storage_path", "")))
+                for r in rows
+            ],
             total_count=total_count,
             page=safe_page,
             page_size=safe_page_size,
@@ -543,22 +690,7 @@ class JobDescriptionService:
         row = self._fetch_jd_row(admin_client, job_description_id)
         item = self._to_item(row)
 
-        clean_path = item.storage_path.strip()
-        if (
-            ".." in clean_path
-            or "\\" in clean_path
-            or not clean_path.startswith(f"{JD_STORAGE_FOLDER}/")
-            or len(clean_path) <= len(JD_STORAGE_FOLDER) + 1
-        ):
-            logger.error(
-                "Refused deletion for JD %d due to unexpected storage_path '%s'.",
-                item.job_description_id,
-                clean_path,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid job description storage path.",
-            )
+        clean_path = self._validate_jd_storage_path(item.storage_path, item.job_description_id)
 
         storage = admin_client.storage.from_(self.bucket_name)
 

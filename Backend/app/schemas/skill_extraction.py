@@ -1,6 +1,8 @@
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.job_descriptions import CanonicalSkillMatchResult
+
 
 # -----------------------------------------------------------------------------
 # 1. Pydantic Models for Structured Output from Gemini LLM
@@ -131,6 +133,7 @@ class JobStartResponse(BaseModel):
     job_id: str
     status: str = "running"
     document_id: int
+    source_type: str = "industry"
     dry_run: bool = False
     message: str = ""
     selected_model: Optional[str] = None
@@ -200,12 +203,26 @@ class ReviewSkillItem(BaseModel):
         default=None,
         description="Standardized extraction method identifier 'llm/<model-id>/<version>'",
     )
+    needs_review: bool = Field(
+        default=False,
+        description="True when item requires manual admin review (e.g. missing raw_phrase with unverified quote)",
+    )
+    validation_warnings: List[str] = Field(
+        default_factory=list,
+        description="Optional non-blocking quality warnings flagged during extraction",
+    )
+    canonical_match: Optional[CanonicalSkillMatchResult] = Field(
+        default=None,
+        description="Optional non-mutating canonical match preview (populated for Job Description review)",
+    )
 
 
 class JobStatusResponse(BaseModel):
     """Response returned when polling extraction job status."""
     job_id: str
-    status: str  # "running" | "done" | "completed" | "completed_with_warnings" | "failed"
+    status: str  # "running" | "in_progress" | "done" | "completed" | "completed_with_warnings" | "failed" | "cancelled"
+    document_id: Optional[int] = None
+    source_type: Optional[str] = None
     progress: ExtractionProgress
     summary: Optional[ExtractionSummary] = None
     session_id: Optional[str] = None

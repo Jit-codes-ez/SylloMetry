@@ -40,10 +40,15 @@ import {
   saveDocumentSkills,
   getGeminiModels,
   getDocumentExtractionStatus,
+  getJobDescriptionTextPreview,
+  startJobDescriptionSkillExtraction,
+  getJobDescriptionExtractionStatus,
+  saveJobDescriptionSkills,
 } from '@/lib/adminAuth';
 import {
   getNotificationPermission,
   getNotificationPreference,
+  setNotificationPreference,
   toggleSkillExtractionNotifications,
   isNotificationSupported,
   notifySkillExtractionTerminalState,
@@ -111,18 +116,94 @@ const FALLBACK_GEMINI_MODELS = [
   },
 ];
 
+const ALLOWED_SKILL_TYPES = new Set(['tool', 'technique', 'concept', 'domain_knowledge']);
+
+const getJdEvidenceIssues = (skill) => {
+  if (!skill) return ['Missing skill data.'];
+  const issues = [];
+  if (skill.needs_review) {
+    issues.push('Flagged for manual review (needs_review=true) by backend verification.');
+  }
+  const qStatus = skill.quote_validation_status;
+  if (qStatus !== 'exact_page_match' && qStatus !== 'page_mismatch') {
+    issues.push('Supporting evidence quote is unverified against the PDF text.');
+  }
+  if (!String(skill.raw_phrase || '').trim()) {
+    issues.push('Original evidence phrase (raw_phrase) is empty.');
+  }
+  if (!String(skill.evidence_quote || '').trim()) {
+    issues.push('Supporting evidence quote is empty.');
+  }
+  return issues;
+};
+
+const getInitialJdSelectionId = (canonicalMatch) => {
+  if (!canonicalMatch) return null;
+  if (canonicalMatch.match_status === 'ambiguous' || canonicalMatch.match_status === 'new') {
+    return null;
+  }
+  if (
+    (canonicalMatch.match_status === 'exact' ||
+      canonicalMatch.match_status === 'variant' ||
+      canonicalMatch.match_status === 'alias') &&
+    canonicalMatch.matched_skill_id
+  ) {
+    return Number(canonicalMatch.matched_skill_id);
+  }
+  return null;
+};
+
+const mapExtractedSkillItem = (s, idx, fallbackExtMethod, modelKey, isJdMode) => {
+  const canonicalMatch = s?.canonical_match || null;
+  const rawType = String(s?.skill_type || 'tool').toLowerCase();
+  const normalizedType = ALLOWED_SKILL_TYPES.has(rawType) ? rawType : isJdMode ? '' : rawType;
+
+  return {
+    temp_id:
+      s?.temp_id || `skill_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+    skill_name: String(s?.skill_name || ''),
+    skill_type: normalizedType,
+    skill_category: String(s?.skill_category || ''),
+    description: String(s?.description || ''),
+    depth_cue: String(s?.depth_cue || ''),
+    raw_phrase: String(s?.raw_phrase || ''),
+    evidence_quote: String(s?.evidence_quote || ''),
+    page_number: s?.page_number ?? 1,
+    verified_page_number: s?.verified_page_number ?? s?.page_number ?? 1,
+    quote_validation_status: String(s?.quote_validation_status || (isJdMode ? 'unverified' : 'exact_page_match')),
+    section_name: String(s?.section_name || ''),
+    confidence: s?.confidence ?? null,
+    confidence_score: typeof s?.confidence_score === 'number' ? s.confidence_score : (typeof s?.confidence === 'number' ? s.confidence : 0.0),
+    aliases: Array.isArray(s?.aliases) ? s.aliases : [],
+    extraction_method:
+      s?.extraction_method || fallbackExtMethod || `llm/${modelKey || 'gemini-3.1-flash-lite'}/v2`,
+    needs_review: Boolean(s?.needs_review),
+    validation_warnings: Array.isArray(s?.validation_warnings) ? s.validation_warnings : [],
+    canonical_match: canonicalMatch,
+    // JD explicit approval state (unapproved by default; never auto-select ambiguous candidates)
+    decision: null,
+    selected_skill_id: isJdMode ? getInitialJdSelectionId(canonicalMatch) : null,
+    custom_skill_id_input: '',
+  };
+};
+
 export default function ExtractSkillsModal({
   doc,
   document: docProp,
+  mode = 'qualification_file',
   isOpen,
   onClose,
   onSuccess,
 }) {
   const docItem = doc || docProp;
-  if (!isOpen || !docItem) return null;
+  const isJdMode = mode === 'job_description';
+  const targetDocId = isJdMode ? docItem?.job_description_id : docItem?.document_id;
+  const docDisplayTitle = isJdMode
+    ? `${docItem?.employer_name || 'Employer'} — ${docItem?.job_title || docItem?.original_filename || 'Job Description'}`
+    : docItem?.document_name || '';
 
-  // Active Tab: 'skills' (Extracted Skills), 'occupations' (Occupation/Role), 'text' (Complete Extracted Text)
-  const [activeTab, setActiveTab] = useState('occupations');
+  // Active Tab: 'skills' (Extracted Skills), 'occupations' (Occupation/Role - QF only), 'text' (Complete Extracted Text)
+  const [activeTab, setActiveTab] = useState(isJdMode ? 'skills' : 'occupations');
 
   // Loading & Error States for Initial Preview (Part 3)
   const [isLoading, setIsLoading] = useState(true);
@@ -161,7 +242,6 @@ export default function ExtractSkillsModal({
   const [availableModels, setAvailableModels] = useState(FALLBACK_GEMINI_MODELS);
   const [selectedModel, setSelectedModel] = useState('gemini-3.1-flash-lite'); // Gemini 3.1 Flash-Lite (Standard) (Primary/Default) default
   const [activeJobModelDisplayName, setActiveJobModelDisplayName] = useState(null);
-  const [activeJobExtractionMethod, setActiveJobExtractionMethod] = useState(null);
 
   // Part 5: Transactional Skill Saving States
   const [isSavingSkills, setIsSavingSkills] = useState(false);
@@ -173,13 +253,16 @@ export default function ExtractSkillsModal({
   // Part 4 Filters & Search in Skill Review Interface
   const [skillSearchQuery, setSkillSearchQuery] = useState('');
   const [skillTypeFilter, setSkillTypeFilter] = useState('all');
+  const [jdDecisionFilter, setJdDecisionFilter] = useState('all');
 
   // Text Filter / Search inside Complete Extracted Text
   const [textSearchQuery, setTextSearchQuery] = useState('');
   const [selectedPageFilter, setSelectedPageFilter] = useState('all');
 
-  // Polling ref for cleanup
+  // Polling & concurrent submit protection refs
   const pollingRef = useRef(null);
+  const inFlightSaveRef = useRef(false);
+  const saveAlertRef = useRef(null);
 
   // Desktop Notification State for Skill Extraction Completion
   const [notificationPermission, setNotificationPermission] = useState(getNotificationPermission());
@@ -260,9 +343,6 @@ export default function ExtractSkillsModal({
         if (statusRes.selected_model) {
           setActiveJobModelDisplayName(statusRes.selected_model);
         }
-        if (statusRes.extraction_method) {
-          setActiveJobExtractionMethod(statusRes.extraction_method);
-        }
 
         if (
           statusRes.status === 'completed' ||
@@ -277,44 +357,31 @@ export default function ExtractSkillsModal({
           const finalModelName = statusRes.selected_model || fallbackModelDisplayName || 'Gemini';
           const finalExtMethod = statusRes.extraction_method || fallbackExtMethod;
           if (finalModelName) setActiveJobModelDisplayName(finalModelName);
-          if (finalExtMethod) setActiveJobExtractionMethod(finalExtMethod);
 
           const rawSkills = statusRes.extracted_skills || [];
-          const mappedSkills = rawSkills.map((s, idx) => ({
-            temp_id: s.temp_id || `skill_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
-            skill_name: String(s.skill_name || ''),
-            skill_type: String(s.skill_type || 'tool').toLowerCase(),
-            skill_category: String(s.skill_category || ''),
-            description: String(s.description || ''),
-            depth_cue: String(s.depth_cue || ''),
-            raw_phrase: String(s.raw_phrase || ''),
-            evidence_quote: String(s.evidence_quote || ''),
-            page_number: s.page_number ?? 1,
-            verified_page_number: s.verified_page_number ?? s.page_number ?? 1,
-            quote_validation_status: String(s.quote_validation_status || 'exact_page_match'),
-            section_name: String(s.section_name || ''),
-            confidence_score: typeof s.confidence_score === 'number' ? s.confidence_score : (s.confidence ?? 0.0),
-            aliases: Array.isArray(s.aliases) ? s.aliases : [],
-            extraction_method: s.extraction_method || finalExtMethod || `llm/${statusRes.model_key || 'gemini-3.1-flash-lite'}/v2`,
-          }));
+          const mappedSkills = rawSkills.map((s, idx) =>
+            mapExtractedSkillItem(s, idx, finalExtMethod, statusRes.model_key, isJdMode)
+          );
 
           setExtractedSkills(mappedSkills);
+          setIsSkillsSaved(false);
+          setSaveSummary(null);
 
           // Trigger native Windows desktop notification on terminal success / partial completion
           notifySkillExtractionTerminalState({
             jobId,
             status: statusRes.status,
-            documentName: docItem.document_name,
-            documentId: docItem.document_id,
+            documentName: docDisplayTitle,
+            documentId: targetDocId,
             extractedCount: mappedSkills.length,
             failedWindowsCount: statusRes.summary?.windows_failed || 0,
             totalWindows: statusRes.summary?.windows_total || statusRes.progress?.total_windows || 0,
             onNotificationClick: () => {
-              try { window.focus(); } catch {}
+              try { window.focus(); } catch { /* ignore focus errors */ }
               setActiveTab('skills');
               window.dispatchEvent(
                 new CustomEvent('syllo:open-extraction-review', {
-                  detail: { documentId: docItem.document_id, jobId },
+                  detail: { documentId: targetDocId, jobId, mode },
                 })
               );
             },
@@ -331,15 +398,15 @@ export default function ExtractSkillsModal({
           notifySkillExtractionTerminalState({
             jobId,
             status: 'failed',
-            documentName: docItem.document_name,
-            documentId: docItem.document_id,
+            documentName: docDisplayTitle,
+            documentId: targetDocId,
             errorMessage: failureMessage,
             onNotificationClick: () => {
-              try { window.focus(); } catch {}
+              try { window.focus(); } catch { /* ignore focus errors */ }
               setActiveTab('skills');
               window.dispatchEvent(
                 new CustomEvent('syllo:open-extraction-review', {
-                  detail: { documentId: docItem.document_id, jobId },
+                  detail: { documentId: targetDocId, jobId, mode },
                 })
               );
             },
@@ -363,7 +430,12 @@ export default function ExtractSkillsModal({
 
   // Fetch extraction preview, allowlisted models, and existing job status on modal open
   useEffect(() => {
+    if (!isOpen || !targetDocId) return undefined;
     let isMounted = true;
+    if (pollingRef.current) {
+      clearInterval(pollingRef.current);
+      pollingRef.current = null;
+    }
 
     async function loadExtractionData() {
       setIsLoading(true);
@@ -372,30 +444,53 @@ export default function ExtractSkillsModal({
       setSubmitSuccess(null);
 
       try {
-        const res = await getDocumentExtractionPreview(docItem.document_id);
-        if (!isMounted) return;
+        if (isJdMode) {
+          const res = await getJobDescriptionTextPreview(targetDocId);
+          if (!isMounted) return;
 
-        setPages(res.pages || []);
-        setTotalPages(res.total_pages || (res.pages ? res.pages.length : 0));
-        setTotalCharacters(res.total_characters || 0);
-
-        // Map occupations with unique local client IDs for editing
-        const mappedOccs = (res.occupations || []).map((o, idx) => ({
-          id: `occ_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
-          occupation_code: String(o.occupation_code || ''),
-          occupation_name: String(o.occupation_name || ''),
-          source_page: o.source_page ?? null,
-        }));
-
-        setOccupations(mappedOccs);
-
-        // If occupations were already submitted previously in DB, mark complete to enable Extract Skills
-        if (res.is_already_submitted) {
+          const previewPages = (res.pages || []).map((p) => ({
+            ...p,
+            text: p.text ?? p.page_text ?? '',
+          }));
+          const computedChars =
+            typeof res.total_characters === 'number'
+              ? res.total_characters
+              : previewPages.reduce(
+                  (acc, p) => acc + (typeof p.char_count === 'number' ? p.char_count : String(p.text || '').length),
+                  0
+                );
+          setPages(previewPages);
+          setTotalPages(res.total_pages || previewPages.length);
+          setTotalCharacters(computedChars);
+          setOccupations([]);
           setIsSubmitted(true);
           setIsOccupationsSaved(true);
         } else {
-          setIsSubmitted(false);
-          setIsOccupationsSaved(false);
+          const res = await getDocumentExtractionPreview(targetDocId);
+          if (!isMounted) return;
+
+          setPages(res.pages || []);
+          setTotalPages(res.total_pages || (res.pages ? res.pages.length : 0));
+          setTotalCharacters(res.total_characters || 0);
+
+          // Map occupations with unique local client IDs for editing
+          const mappedOccs = (res.occupations || []).map((o, idx) => ({
+            id: `occ_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
+            occupation_code: String(o.occupation_code || ''),
+            occupation_name: String(o.occupation_name || ''),
+            source_page: o.source_page ?? null,
+          }));
+
+          setOccupations(mappedOccs);
+
+          // If occupations were already submitted previously in DB, mark complete to enable Extract Skills
+          if (res.is_already_submitted) {
+            setIsSubmitted(true);
+            setIsOccupationsSaved(true);
+          } else {
+            setIsSubmitted(false);
+            setIsOccupationsSaved(false);
+          }
         }
       } catch (err) {
         if (!isMounted) return;
@@ -422,7 +517,11 @@ export default function ExtractSkillsModal({
       });
 
     // Check if an extraction job is active or completed for this document
-    getDocumentExtractionStatus(docItem.document_id)
+    const statusPromise = isJdMode
+      ? getJobDescriptionExtractionStatus(targetDocId)
+      : getDocumentExtractionStatus(targetDocId);
+
+    statusPromise
       .then((statusRes) => {
         if (!isMounted) return;
         const latest = statusRes?.latest_job;
@@ -431,8 +530,8 @@ export default function ExtractSkillsModal({
           const mKey = latest.summary_data?.model_key || latest.model_key;
           const extMethod = latest.summary_data?.extraction_method || latest.extraction_method;
           if (mName) setActiveJobModelDisplayName(mName);
-          if (extMethod) setActiveJobExtractionMethod(extMethod);
           if (mKey) setSelectedModel(mKey);
+          if (latest.job_id) setExtractionJobId(latest.job_id);
 
           if (latest.status === 'in_progress' || latest.status === 'running') {
             setIsExtractingSkills(true);
@@ -446,24 +545,13 @@ export default function ExtractSkillsModal({
           ) {
             setIsSkillsExtracted(true);
             const rawSkills = latest.extraction_data || [];
-            const mappedSkills = rawSkills.map((s, idx) => ({
-              temp_id: s.temp_id || `skill_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
-              skill_name: String(s.skill_name || ''),
-              skill_type: String(s.skill_type || 'tool').toLowerCase(),
-              skill_category: String(s.skill_category || ''),
-              description: String(s.description || ''),
-              depth_cue: String(s.depth_cue || ''),
-              raw_phrase: String(s.raw_phrase || ''),
-              evidence_quote: String(s.evidence_quote || ''),
-              page_number: s.page_number ?? 1,
-              verified_page_number: s.verified_page_number ?? s.page_number ?? 1,
-              quote_validation_status: String(s.quote_validation_status || 'exact_page_match'),
-              section_name: String(s.section_name || ''),
-              confidence_score: typeof s.confidence_score === 'number' ? s.confidence_score : (s.confidence ?? 0.0),
-              aliases: Array.isArray(s.aliases) ? s.aliases : [],
-              extraction_method: s.extraction_method || extMethod || `llm/${mKey || 'gemini-3.1-flash-lite'}/v2`,
-            }));
+            const mappedSkills = rawSkills.map((s, idx) =>
+              mapExtractedSkillItem(s, idx, extMethod, mKey, isJdMode)
+            );
             setExtractedSkills(mappedSkills);
+          } else if (latest.status === 'failed' && isJdMode) {
+            setExtractionError(latest.error || 'Previous skill extraction failed. You can retry below.');
+            setExtractionErrorCategory(latest.error_category || null);
           }
         }
       })
@@ -474,7 +562,8 @@ export default function ExtractSkillsModal({
     return () => {
       isMounted = false;
     };
-  }, [docItem.document_id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, targetDocId, isJdMode]);
 
   // Handle Input Changes for Occupations (Part 3)
   const handleOccupationChange = (id, field, value) => {
@@ -531,7 +620,7 @@ export default function ExtractSkillsModal({
 
     const seenCodes = new Set();
 
-    occupations.forEach((occ, idx) => {
+    occupations.forEach((occ) => {
       const rowErrors = {};
       const code = String(occ.occupation_code || '').trim();
       const name = String(occ.occupation_name || '').trim();
@@ -612,7 +701,8 @@ export default function ExtractSkillsModal({
   // =========================================================================
 
   const handleStartSkillExtraction = async () => {
-    if (!isSubmitted) return;
+    if (isExtractingSkills) return;
+    if (!isJdMode && !isSubmitted) return;
 
     if (!selectedModel) {
       setActiveTab('skills');
@@ -625,6 +715,10 @@ export default function ExtractSkillsModal({
     setIsExtractingSkills(true);
     setExtractionError(null);
     setExtractionErrorCategory(null);
+    setIsSkillsSaved(false);
+    setSaveSummary(null);
+    setSaveSkillsSuccess(null);
+    setSaveSkillsError(null);
     setExtractionProgress({
       windows_done: 0,
       total_windows: 0,
@@ -637,17 +731,31 @@ export default function ExtractSkillsModal({
       setActiveJobModelDisplayName(chosenName);
 
       // Start skill extraction background job with admin-selected model
-      const startRes = await startSkillExtraction(docItem.document_id, false, selectedModel);
+      const startRes = isJdMode
+        ? await startJobDescriptionSkillExtraction(targetDocId, false, selectedModel)
+        : await startSkillExtraction(targetDocId, false, selectedModel);
       const jobId = startRes.job_id;
       setExtractionJobId(jobId);
 
       const jobModelName = startRes.selected_model || chosenName;
       const jobExtMethod = startRes.extraction_method;
       setActiveJobModelDisplayName(jobModelName);
-      if (jobExtMethod) setActiveJobExtractionMethod(jobExtMethod);
 
       startPollingJob(jobId, jobModelName, jobExtMethod);
     } catch (err) {
+      if (isJdMode && err.status === 409) {
+        try {
+          const statusRes = await getJobDescriptionExtractionStatus(targetDocId);
+          const latest = statusRes?.latest_job;
+          if (latest && (latest.status === 'in_progress' || latest.status === 'running') && latest.job_id) {
+            setExtractionJobId(latest.job_id);
+            startPollingJob(latest.job_id, latest.selected_model, latest.extraction_method);
+            return;
+          }
+        } catch {
+          // Fall through to showing conflict error message
+        }
+      }
       setIsExtractingSkills(false);
       setExtractionError(
         err.message || 'Failed to start skill extraction. Please retry.'
@@ -670,25 +778,245 @@ export default function ExtractSkillsModal({
     setSaveSkillsError(null);
   };
 
-  // Remove a skill completely from the review state
+  // JD-specific explicit decision handlers
+  const handleJdDecisionChange = (tempId, nextDecision, selectedIdOverride = undefined) => {
+    setExtractedSkills((prev) =>
+      prev.map((skill) => {
+        if (skill.temp_id !== tempId) return skill;
+        const issues = getJdEvidenceIssues(skill);
+        if ((nextDecision === 'use_existing' || nextDecision === 'create_new') && issues.length > 0) {
+          return skill;
+        }
+        let nextSelectedId = skill.selected_skill_id;
+        if (selectedIdOverride !== undefined) {
+          nextSelectedId = selectedIdOverride;
+        } else if (nextDecision === 'use_existing' && !nextSelectedId) {
+          nextSelectedId = getInitialJdSelectionId(skill.canonical_match);
+        }
+        return {
+          ...skill,
+          decision: nextDecision,
+          selected_skill_id: nextSelectedId,
+        };
+      })
+    );
+    setIsSkillsSaved(false);
+    setSaveSkillsError(null);
+    setSaveSkillsSuccess(null);
+  };
+
+  const handleJdSelectCandidate = (tempId, skillId) => {
+    const parsedId = Number(skillId);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) return;
+    setExtractedSkills((prev) =>
+      prev.map((skill) => {
+        if (skill.temp_id !== tempId) return skill;
+        if (getJdEvidenceIssues(skill).length > 0) return skill;
+        return {
+          ...skill,
+          decision: 'use_existing',
+          selected_skill_id: parsedId,
+          custom_skill_id_input: '',
+        };
+      })
+    );
+    setIsSkillsSaved(false);
+    setSaveSkillsError(null);
+    setSaveSkillsSuccess(null);
+  };
+
+  const handleJdCustomSkillIdChange = (tempId, rawValue) => {
+    const trimmed = String(rawValue || '').trim();
+    const numericId = trimmed && /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+    setExtractedSkills((prev) =>
+      prev.map((skill) => {
+        if (skill.temp_id !== tempId) return skill;
+        return {
+          ...skill,
+          custom_skill_id_input: rawValue,
+          selected_skill_id: numericId && numericId > 0 ? numericId : null,
+        };
+      })
+    );
+    setIsSkillsSaved(false);
+    setSaveSkillsError(null);
+    setSaveSkillsSuccess(null);
+  };
+
+  const handleJdApproveCleanExactMatches = () => {
+    setExtractedSkills((prev) =>
+      prev.map((skill) => {
+        if (skill.decision !== null) return skill;
+        if (getJdEvidenceIssues(skill).length > 0) return skill;
+        const cm = skill.canonical_match;
+        if (
+          cm &&
+          cm.match_status === 'exact' &&
+          !cm.alias_conflict &&
+          cm.matched_skill_id
+        ) {
+          return {
+            ...skill,
+            decision: 'use_existing',
+            selected_skill_id: Number(cm.matched_skill_id),
+          };
+        }
+        return skill;
+      })
+    );
+    setIsSkillsSaved(false);
+    setSaveSkillsError(null);
+  };
+
+  const handleJdExcludeInvalidItems = () => {
+    setExtractedSkills((prev) =>
+      prev.map((skill) => {
+        if (getJdEvidenceIssues(skill).length > 0 && skill.decision !== 'exclude') {
+          return {
+            ...skill,
+            decision: 'exclude',
+          };
+        }
+        return skill;
+      })
+    );
+    setIsSkillsSaved(false);
+    setSaveSkillsError(null);
+  };
+
+  // Remove a skill completely from the review state (QF mode)
   const handleRemoveSkill = (tempId) => {
     setExtractedSkills((prev) => prev.filter((skill) => skill.temp_id !== tempId));
     setIsSkillsSaved(false);
     setSaveSkillsError(null);
   };
 
-  // Part 5: Save Reviewed Skills and Evidence to Database
+  // Part 5 / Phase 2B: Save Reviewed Skills and Evidence to Database
   const handleSaveSkills = async () => {
-    if (isSavingSkills || isSkillsSaved) return;
+    if (inFlightSaveRef.current || isSavingSkills) return;
+    if (!isJdMode && isSkillsSaved) return;
+
     setSaveSkillsError(null);
     setSaveSkillsSuccess(null);
+
+    if (isJdMode) {
+      const decidedSkills = extractedSkills.filter(
+        (s) => s.decision === 'use_existing' || s.decision === 'create_new' || s.decision === 'exclude'
+      );
+
+      if (decidedSkills.length === 0) {
+        setSaveSkillsError(
+          'No items have been approved or excluded yet. Select Use Existing, Create New, or Exclude before saving.'
+        );
+        return;
+      }
+
+      for (let i = 0; i < decidedSkills.length; i++) {
+        const s = decidedSkills[i];
+        const cardIndex = extractedSkills.findIndex((item) => item.temp_id === s.temp_id) + 1;
+        if (s.decision === 'exclude') continue;
+
+        const issues = getJdEvidenceIssues(s);
+        if (issues.length > 0) {
+          setSaveSkillsError(
+            `Skill #${cardIndex} ('${s.skill_name || 'Unnamed'}') failed evidence validation (${issues[0]}). Exclude it instead of approving.`
+          );
+          return;
+        }
+
+        if (s.decision === 'use_existing') {
+          if (!s.selected_skill_id || !Number.isInteger(Number(s.selected_skill_id)) || Number(s.selected_skill_id) <= 0) {
+            setSaveSkillsError(
+              `Skill #${cardIndex} ('${s.skill_name}') requires selecting an existing canonical skill ID.`
+            );
+            return;
+          }
+        } else if (s.decision === 'create_new') {
+          if (!String(s.skill_name || '').trim()) {
+            setSaveSkillsError(`Skill #${cardIndex} (Create New) requires a canonical skill name.`);
+            return;
+          }
+          if (!ALLOWED_SKILL_TYPES.has(String(s.skill_type || '').trim().toLowerCase())) {
+            setSaveSkillsError(
+              `Skill #${cardIndex} ('${s.skill_name}') has invalid skill type '${s.skill_type}'. Allowed: tool, technique, concept, domain_knowledge.`
+            );
+            return;
+          }
+          if (!String(s.skill_category || '').trim()) {
+            setSaveSkillsError(`Skill #${cardIndex} ('${s.skill_name}') requires a skill category.`);
+            return;
+          }
+          if (!String(s.description || '').trim()) {
+            setSaveSkillsError(`Skill #${cardIndex} ('${s.skill_name}') requires a description.`);
+            return;
+          }
+        }
+      }
+
+      const decisionItems = decidedSkills.map((s) => {
+        const reviewedSection =
+          typeof s.section_name === 'string' && s.section_name.trim()
+            ? s.section_name.trim()
+            : null;
+        const base = {
+          temp_id: s.temp_id,
+          job_id: extractionJobId || null,
+          decision: s.decision,
+          section_name: reviewedSection,
+        };
+        if (s.decision === 'use_existing') {
+          return {
+            ...base,
+            selected_skill_id: Number(s.selected_skill_id),
+            aliases: Array.isArray(s.aliases) ? s.aliases : [],
+          };
+        }
+        if (s.decision === 'create_new') {
+          return {
+            ...base,
+            skill_name: String(s.skill_name).trim(),
+            skill_type: String(s.skill_type).trim().toLowerCase(),
+            skill_category: String(s.skill_category).trim(),
+            description: String(s.description).trim(),
+            aliases: Array.isArray(s.aliases) ? s.aliases : [],
+          };
+        }
+        return base;
+      });
+
+      inFlightSaveRef.current = true;
+      setIsSavingSkills(true);
+      try {
+        const res = await saveJobDescriptionSkills(targetDocId, decisionItems, extractionJobId);
+        const allDecided = decidedSkills.length === extractedSkills.length;
+        setIsSkillsSaved(allDecided);
+        setSaveSummary(res);
+
+        const warningSuffix =
+          Array.isArray(res.warnings) && res.warnings.length > 0
+            ? ` Warnings: ${res.warnings.join(' | ')}`
+            : '';
+
+        setSaveSkillsSuccess(
+          `Saved JD decisions! (${res.evidence_inserted ?? 0} evidence inserted, ${res.reused_skills_count ?? 0} existing skills reused, ${res.new_skills_created ?? 0} new canonical skills created, ${res.duplicates_skipped ?? 0} duplicates skipped, ${res.excluded_count ?? 0} excluded).${warningSuffix}`
+        );
+
+        if (onSuccess) onSuccess();
+      } catch (err) {
+        setSaveSkillsError(err.message || 'Failed to save job description skills and evidence. Please retry.');
+      } finally {
+        inFlightSaveRef.current = false;
+        setIsSavingSkills(false);
+      }
+      return;
+    }
 
     if (extractedSkills.length === 0) {
       setSaveSkillsError('No skills available to save.');
       return;
     }
 
-    // Client-side pre-validation
+    // Client-side pre-validation (Qualification File mode)
     let hasValidationError = false;
     for (let i = 0; i < extractedSkills.length; i++) {
       const s = extractedSkills[i];
@@ -706,6 +1034,7 @@ export default function ExtractSkillsModal({
 
     if (hasValidationError) return;
 
+    inFlightSaveRef.current = true;
     setIsSavingSkills(true);
     try {
       const res = await saveDocumentSkills(docItem.document_id, extractedSkills);
@@ -720,6 +1049,7 @@ export default function ExtractSkillsModal({
     } catch (err) {
       setSaveSkillsError(err.message || 'Failed to save skills and evidence. Please retry.');
     } finally {
+      inFlightSaveRef.current = false;
       setIsSavingSkills(false);
     }
   };
@@ -735,20 +1065,28 @@ export default function ExtractSkillsModal({
     setExtractionErrorCategory(null);
   };
 
-  // Filter skills by search query and skill_type
+  // Filter skills by search query, skill_type, and (in JD mode) decision status
   const filteredSkills = extractedSkills.filter((skill) => {
     if (skillTypeFilter !== 'all' && skill.skill_type !== skillTypeFilter) {
       return false;
     }
+    if (isJdMode && jdDecisionFilter !== 'all') {
+      const hasIssues = getJdEvidenceIssues(skill).length > 0;
+      if (jdDecisionFilter === 'pending' && skill.decision !== null) return false;
+      if (jdDecisionFilter === 'invalid' && !hasIssues) return false;
+      if (jdDecisionFilter === 'ambiguous' && skill.canonical_match?.match_status !== 'ambiguous') return false;
+      if (jdDecisionFilter === 'decided' && skill.decision === null) return false;
+    }
     if (skillSearchQuery.trim()) {
       const q = skillSearchQuery.trim().toLowerCase();
       const inName = skill.skill_name?.toLowerCase().includes(q);
+      const inCanonicalName = skill.canonical_match?.matched_skill_name?.toLowerCase().includes(q);
       const inCategory = skill.skill_category?.toLowerCase().includes(q);
       const inDesc = skill.description?.toLowerCase().includes(q);
       const inPhrase = skill.raw_phrase?.toLowerCase().includes(q);
       const inEvidence = skill.evidence_quote?.toLowerCase().includes(q);
       const inAliases = (skill.aliases || []).some((a) => a.toLowerCase().includes(q));
-      return inName || inCategory || inDesc || inPhrase || inEvidence || inAliases;
+      return inName || inCanonicalName || inCategory || inDesc || inPhrase || inEvidence || inAliases;
     }
     return true;
   });
@@ -762,7 +1100,27 @@ export default function ExtractSkillsModal({
     domain_knowledge: extractedSkills.filter((s) => s.skill_type === 'domain_knowledge').length,
   };
 
-  if (typeof window === 'undefined' || !window.document?.body) {
+  const jdStats = {
+    pending: extractedSkills.filter((s) => s.decision === null).length,
+    useExisting: extractedSkills.filter((s) => s.decision === 'use_existing').length,
+    createNew: extractedSkills.filter((s) => s.decision === 'create_new').length,
+    excluded: extractedSkills.filter((s) => s.decision === 'exclude').length,
+    decided: extractedSkills.filter((s) => s.decision !== null).length,
+    invalid: extractedSkills.filter((s) => getJdEvidenceIssues(s).length > 0).length,
+    unexcludedInvalid: extractedSkills.filter(
+      (s) => getJdEvidenceIssues(s).length > 0 && s.decision !== 'exclude'
+    ).length,
+    cleanExactPending: extractedSkills.filter(
+      (s) =>
+        s.decision === null &&
+        getJdEvidenceIssues(s).length === 0 &&
+        s.canonical_match?.match_status === 'exact' &&
+        !s.canonical_match?.alias_conflict &&
+        Boolean(s.canonical_match?.matched_skill_id)
+    ).length,
+  };
+
+  if (!isOpen || !docItem || typeof window === 'undefined' || !window.document?.body) {
     return null;
   }
 
@@ -798,12 +1156,18 @@ export default function ExtractSkillsModal({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-base sm:text-lg font-bold text-white tracking-wide truncate">
-                  Extraction & Skill Review
+                <h3 id="extract-skills-modal-title" className="text-base sm:text-lg font-bold text-white tracking-wide truncate">
+                  {isJdMode ? 'JD Extraction & Canonical Review' : 'Extraction & Skill Review'}
                 </h3>
+                {isJdMode && (
+                  <span className="px-2 py-0.5 rounded-md bg-[#36081B] border border-[#F5C563]/40 text-[#F5C563] text-[10px] font-bold uppercase tracking-wider">
+                    Job Description
+                  </span>
+                )}
               </div>
               <p className="text-xs text-[#FFBAC7]/70 truncate font-mono mt-0.5">
-                {docItem.document_name}
+                {docDisplayTitle}
+                {isJdMode && docItem.original_filename ? ` • ${docItem.original_filename}` : ''}
               </p>
             </div>
           </div>
@@ -946,22 +1310,24 @@ export default function ExtractSkillsModal({
               </span>
             </button>
           </div>
-            {/* Tab 2: Occupation / Role (Part 3) */}
-            <button
-              type="button"
-              onClick={() => setActiveTab('occupations')}
-              className={`flex items-center gap-2 px-4 py-2.5 border-b-2 text-xs sm:text-sm font-bold tracking-wide transition-colors cursor-pointer ${
-                activeTab === 'occupations'
-                  ? 'border-[#C73659] text-white bg-[#220412]/50 rounded-t-lg'
-                  : 'border-transparent text-[#FFBAC7]/60 hover:text-[#FFBAC7] hover:bg-[#200410]/30 rounded-t-lg'
-              }`}
-            >
-              <Briefcase size={15} />
-              <span>Occupation / Role</span>
-              <span className="px-2 py-0.5 rounded-full bg-[#36081B] text-[11px] font-mono text-[#FFA8B8]">
-                {occupations.length}
-              </span>
-            </button>
+            {/* Tab 2: Occupation / Role (Qualification File Mode Only) */}
+            {!isJdMode && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('occupations')}
+                className={`flex items-center gap-2 px-4 py-2.5 border-b-2 text-xs sm:text-sm font-bold tracking-wide transition-colors cursor-pointer ${
+                  activeTab === 'occupations'
+                    ? 'border-[#C73659] text-white bg-[#220412]/50 rounded-t-lg'
+                    : 'border-transparent text-[#FFBAC7]/60 hover:text-[#FFBAC7] hover:bg-[#200410]/30 rounded-t-lg'
+                }`}
+              >
+                <Briefcase size={15} />
+                <span>Occupation / Role</span>
+                <span className="px-2 py-0.5 rounded-full bg-[#36081B] text-[11px] font-mono text-[#FFA8B8]">
+                  {occupations.length}
+                </span>
+              </button>
+            )}
 
           {/* Tab 3: Extracted Skills (Part 4) */}
             <button
@@ -988,7 +1354,13 @@ export default function ExtractSkillsModal({
             {isSkillsExtracted ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-950/70 border border-emerald-500/40 text-emerald-300 text-xs font-semibold">
                 <CheckCircle2 size={13} className="text-emerald-400" />
-                {extractedSkills.length} Skills Extracted
+                {isJdMode
+                  ? `${jdStats.decided}/${extractedSkills.length} Decided`
+                  : `${extractedSkills.length} Skills Extracted`}
+              </span>
+            ) : isJdMode ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/40 text-amber-200 text-xs font-medium">
+                {isExtractingSkills ? 'Extracting JD Skills...' : 'Ready for JD Skill Extraction'}
               </span>
             ) : isSubmitted ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/40 text-amber-200 text-xs font-medium">
@@ -1012,11 +1384,14 @@ export default function ExtractSkillsModal({
               <Loader2 size={36} className="text-[#C73659] animate-spin" />
               <div className="space-y-1">
                 <p className="text-sm font-bold text-white">
-                  Extracting PDF text & identifying occupations...
+                  {isJdMode
+                    ? 'Loading job description text & extraction status...'
+                    : 'Extracting PDF text & identifying occupations...'}
                 </p>
                 <p className="text-xs text-[#FFBAC7]/60">
-                  Parsing pages with PyMuPDF and executing deterministic section
-                  matching without LLM.
+                  {isJdMode
+                    ? 'Fetching cleaned PyMuPDF page text without invoking any LLM.'
+                    : 'Parsing pages with PyMuPDF and executing deterministic section matching without LLM.'}
                 </p>
               </div>
             </div>
@@ -1068,7 +1443,11 @@ export default function ExtractSkillsModal({
                 <div className="space-y-4">
                   {/* Save Skills Success Alert (Part 5) */}
                   {saveSkillsSuccess && (
-                    <div className="flex items-center gap-2.5 p-3.5 rounded-xl border border-emerald-500/50 bg-emerald-950/80 text-emerald-200 text-xs font-medium animate-in fade-in duration-200">
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex items-center gap-2.5 p-3.5 rounded-xl border border-emerald-500/50 bg-emerald-950/80 text-emerald-200 text-xs font-medium animate-in fade-in duration-200"
+                    >
                       <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
                       <span>{saveSkillsSuccess}</span>
                     </div>
@@ -1076,7 +1455,12 @@ export default function ExtractSkillsModal({
 
                   {/* Save Skills Error Alert (Part 5) */}
                   {saveSkillsError && (
-                    <div className="flex items-center gap-2.5 p-3.5 rounded-xl border border-rose-500/50 bg-rose-950/80 text-rose-200 text-xs font-medium animate-in fade-in duration-200">
+                    <div
+                      ref={saveAlertRef}
+                      role="alert"
+                      aria-live="polite"
+                      className="flex items-center gap-2.5 p-3.5 rounded-xl border border-rose-500/50 bg-rose-950/80 text-rose-200 text-xs font-medium animate-in fade-in duration-200"
+                    >
                       <AlertCircle size={16} className="text-rose-400 shrink-0" />
                       <span>{saveSkillsError}</span>
                     </div>
@@ -1186,13 +1570,15 @@ export default function ExtractSkillsModal({
                           <Cpu size={13} className="text-[#F5C563]" />
                           <span>Choose Another Model</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('occupations')}
-                          className="px-4 py-2 rounded-xl bg-[#200410] border border-[#850E35]/60 hover:bg-[#36081B] text-xs font-semibold text-[#FFBAC7]/80 transition-colors cursor-pointer"
-                        >
-                          Review Occupations
-                        </button>
+                        {!isJdMode && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('occupations')}
+                            className="px-4 py-2 rounded-xl bg-[#200410] border border-[#850E35]/60 hover:bg-[#36081B] text-xs font-semibold text-[#FFBAC7]/80 transition-colors cursor-pointer"
+                          >
+                            Review Occupations
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1216,9 +1602,6 @@ export default function ExtractSkillsModal({
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
                         {availableModels.map((model) => {
                           const isSelected = selectedModel === model.model_key;
-                          const providerName =
-                            model.provider ||
-                            (model.model_id?.startsWith('openai') ? 'Groq' : 'Google Gemini');
                           return (
                             <div
                               key={model.model_key}
@@ -1432,10 +1815,76 @@ export default function ExtractSkillsModal({
                             <span>Extracted via {activeJobModelDisplayName || availableModels.find((m) => m.model_key === selectedModel)?.display_name || 'AI Model'}</span>
                           </span>
                           <span className="text-[11px] font-mono text-[#F5C563] bg-[#2E0818] border border-[#850E35]/50 px-2.5 py-0.5 rounded-full">
-                            Temporary Review State
+                            {isJdMode ? 'JD Canonical Review' : 'Temporary Review State'}
                           </span>
                         </div>
                       </div>
+
+                      {/* JD Mode Decision Summary & Quick Filters */}
+                      {isJdMode && extractedSkills.length > 0 && (
+                        <div className="rounded-2xl border border-[#850E35]/40 bg-[#1B030E] p-3.5 space-y-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {[
+                                { key: 'all', label: 'All Decisions', count: extractedSkills.length },
+                                { key: 'pending', label: 'Pending', count: jdStats.pending },
+                                { key: 'decided', label: 'Decided', count: jdStats.decided },
+                                {
+                                  key: 'ambiguous',
+                                  label: 'Ambiguous',
+                                  count: extractedSkills.filter(
+                                    (s) => s.canonical_match?.match_status === 'ambiguous'
+                                  ).length,
+                                },
+                                { key: 'invalid', label: 'Needs Review', count: jdStats.invalid },
+                              ].map((f) => (
+                                <button
+                                  key={f.key}
+                                  type="button"
+                                  onClick={() => setJdDecisionFilter(f.key)}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                                    jdDecisionFilter === f.key
+                                      ? 'bg-[#850E35] text-white border border-[#C73659]/60'
+                                      : 'bg-[#140209] text-[#FFBAC7]/70 hover:text-white border border-[#850E35]/40'
+                                  }`}
+                                >
+                                  {f.label} <span className="font-mono opacity-80">({f.count})</span>
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {jdStats.cleanExactPending > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={handleJdApproveCleanExactMatches}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-950/80 hover:bg-emerald-900/90 border border-emerald-500/50 text-emerald-200 text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                  <CheckCircle2 size={12} className="text-emerald-400" />
+                                  <span>Approve Clean Exact Matches ({jdStats.cleanExactPending})</span>
+                                </button>
+                              )}
+                              {jdStats.unexcludedInvalid > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={handleJdExcludeInvalidItems}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-900/90 border border-rose-500/50 text-rose-200 text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                  <ShieldAlert size={12} className="text-rose-400" />
+                                  <span>Exclude Blocked ({jdStats.unexcludedInvalid})</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#FFBAC7]/75 font-mono pt-1 border-t border-[#850E35]/25">
+                            <span>Use Existing: <strong className="text-emerald-300">{jdStats.useExisting}</strong></span>
+                            <span>Create New: <strong className="text-[#F5C563]">{jdStats.createNew}</strong></span>
+                            <span>Excluded: <strong className="text-rose-300">{jdStats.excluded}</strong></span>
+                            <span>Pending: <strong className="text-white">{jdStats.pending}</strong></span>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Empty Skills State */}
                       {filteredSkills.length === 0 && (
@@ -1458,6 +1907,514 @@ export default function ExtractSkillsModal({
                             concept: 'bg-purple-950/70 border-purple-500/50 text-purple-300',
                             domain_knowledge: 'bg-amber-950/70 border-amber-500/50 text-amber-300',
                           }[skill.skill_type] || 'bg-[#36081B] border-[#850E35]/60 text-[#FFA8B8]';
+
+                          if (isJdMode) {
+                            const evidenceIssues = getJdEvidenceIssues(skill);
+                            const hasEvidenceBlock = evidenceIssues.length > 0;
+                            const cm = skill.canonical_match || {
+                              match_status: 'new',
+                              matched_skill_id: null,
+                              matched_skill_name: null,
+                              match_candidates: [],
+                              matched_via: null,
+                              alias_conflict: false,
+                              conflicting_aliases: [],
+                            };
+                            const candidates = Array.isArray(cm.match_candidates) ? cm.match_candidates : [];
+                            const isExistingSelected = skill.decision === 'use_existing';
+                            const isCreateNewSelected = skill.decision === 'create_new';
+                            const isExcluded = skill.decision === 'exclude';
+
+                            const matchBadgeConfig = {
+                              exact: {
+                                label: 'Exact Canonical Match',
+                                cls: 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300',
+                              },
+                              variant: {
+                                label: 'Variant Match',
+                                cls: 'bg-cyan-950/80 border-cyan-500/50 text-cyan-300',
+                              },
+                              alias: {
+                                label: 'Canonical Alias Match',
+                                cls: 'bg-sky-950/80 border-sky-500/50 text-sky-300',
+                              },
+                              ambiguous: {
+                                label: 'Ambiguous Match — Select Candidate',
+                                cls: 'bg-amber-950/80 border-amber-500/60 text-amber-300',
+                              },
+                              new: {
+                                label: 'New Skill',
+                                cls: 'bg-purple-950/80 border-purple-500/50 text-purple-200',
+                              },
+                            }[cm.match_status] || {
+                              label: 'New Skill',
+                              cls: 'bg-[#36081B] border-[#850E35]/60 text-[#FFA8B8]',
+                            };
+
+                            const confidenceDisplay =
+                              typeof skill.confidence_score === 'number' && skill.confidence_score > 0
+                                ? `${(skill.confidence_score * 100).toFixed(1)}%`
+                                : skill.confidence
+                                ? String(skill.confidence).toUpperCase()
+                                : null;
+
+                            return (
+                              <div
+                                key={skill.temp_id}
+                                className={`rounded-2xl border p-4 sm:p-5 space-y-3.5 shadow-md transition-all text-left ${
+                                  isExcluded
+                                    ? 'border-rose-500/30 bg-[#140209]/70 opacity-70'
+                                    : isExistingSelected
+                                    ? 'border-emerald-500/60 bg-[#200410]'
+                                    : isCreateNewSelected
+                                    ? 'border-[#F5C563]/60 bg-[#200410]'
+                                    : 'border-[#850E35]/50 bg-[#200410] hover:border-[#C73659]/70'
+                                }`}
+                              >
+                                {/* JD Card Header */}
+                                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-[#850E35]/30">
+                                  <div className="flex-1 w-full flex items-center gap-2 min-w-0">
+                                    <span className="text-xs font-mono text-[#FFBAC7]/40 w-6 shrink-0">
+                                      #{index + 1}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      value={skill.skill_name}
+                                      readOnly={isExistingSelected}
+                                      onChange={(e) =>
+                                        handleSkillChange(skill.temp_id, 'skill_name', e.target.value)
+                                      }
+                                      aria-invalid={
+                                        isCreateNewSelected && !String(skill.skill_name || '').trim()
+                                          ? 'true'
+                                          : 'false'
+                                      }
+                                      placeholder="Canonical Skill Name"
+                                      className={`flex-1 px-3 py-1.5 rounded-xl bg-[#140209] border text-white font-bold text-sm tracking-wide focus:outline-none ${
+                                        isExistingSelected
+                                          ? 'border-[#850E35]/30 text-white/75 cursor-not-allowed'
+                                          : isCreateNewSelected && !String(skill.skill_name || '').trim()
+                                          ? 'border-rose-500 focus:border-rose-400'
+                                          : 'border-[#850E35]/60 focus:border-[#C73659]'
+                                      }`}
+                                    />
+                                  </div>
+
+                                  <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+                                    <select
+                                      value={skill.skill_type}
+                                      disabled={isExistingSelected}
+                                      onChange={(e) =>
+                                        handleSkillChange(skill.temp_id, 'skill_type', e.target.value)
+                                      }
+                                      aria-invalid={
+                                        isCreateNewSelected && !ALLOWED_SKILL_TYPES.has(skill.skill_type)
+                                          ? 'true'
+                                          : 'false'
+                                      }
+                                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border focus:outline-none ${
+                                        isExistingSelected ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'
+                                      } ${typeBadgeColor}`}
+                                    >
+                                      {!ALLOWED_SKILL_TYPES.has(skill.skill_type) && (
+                                        <option value="" className="bg-[#18030C] text-rose-300">
+                                          Select valid type...
+                                        </option>
+                                      )}
+                                      <option value="tool" className="bg-[#18030C] text-cyan-300">
+                                        tool
+                                      </option>
+                                      <option value="technique" className="bg-[#18030C] text-emerald-300">
+                                        technique
+                                      </option>
+                                      <option value="concept" className="bg-[#18030C] text-purple-300">
+                                        concept
+                                      </option>
+                                      <option value="domain_knowledge" className="bg-[#18030C] text-amber-300">
+                                        domain_knowledge
+                                      </option>
+                                    </select>
+
+                                    <span className="px-2.5 py-1 rounded-xl bg-[#18030C] border border-[#850E35]/50 text-[#FFBAC7] text-[11px] font-mono">
+                                      p.{skill.verified_page_number ?? skill.page_number}
+                                    </span>
+
+                                    {confidenceDisplay && (
+                                      <div
+                                        title="Extraction confidence (Read-only)"
+                                        className="px-2.5 py-1 rounded-xl bg-[#280516] border border-[#850E35]/60 text-[#F5C563] text-xs font-mono font-bold shrink-0 select-none"
+                                      >
+                                        {confidenceDisplay}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Evidence Validation Warnings Box */}
+                                {(hasEvidenceBlock || skill.validation_warnings.length > 0) && (
+                                  <div className="rounded-xl border border-amber-500/50 bg-amber-950/40 p-3 space-y-1.5 text-xs">
+                                    <div className="flex items-center gap-2 font-bold text-amber-200">
+                                      <ShieldAlert size={14} className="text-amber-400 shrink-0" />
+                                      <span>
+                                        {hasEvidenceBlock
+                                          ? 'Evidence Validation Blocked — Only Exclude Permitted'
+                                          : 'Extraction Validation Warnings'}
+                                      </span>
+                                    </div>
+                                    {evidenceIssues.map((issue, issueIdx) => (
+                                      <p key={`issue-${issueIdx}`} className="text-[11px] text-rose-200 pl-5">
+                                        • {issue}
+                                      </p>
+                                    ))}
+                                    {skill.validation_warnings.map((warn, wIdx) => (
+                                      <p key={`warn-${wIdx}`} className="text-[11px] text-amber-200/90 pl-5">
+                                        • {warn}
+                                      </p>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {/* Canonical Match & Admin Approval Decision Panel */}
+                                <div className="rounded-xl border border-[#850E35]/50 bg-[#16020B] p-3.5 space-y-3">
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className={`px-2.5 py-0.5 rounded-md border text-[11px] font-bold ${matchBadgeConfig.cls}`}>
+                                        {matchBadgeConfig.label}
+                                      </span>
+                                      {cm.matched_skill_id && cm.matched_skill_name && (
+                                        <span className="text-xs font-mono text-white bg-[#280516] border border-[#850E35]/60 px-2.5 py-0.5 rounded-md">
+                                          Canonical #{cm.matched_skill_id} — {cm.matched_skill_name}
+                                        </span>
+                                      )}
+                                      {cm.matched_via && (
+                                        <span className="text-[10px] font-mono text-[#FFBAC7]/60">
+                                          via {cm.matched_via}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <span
+                                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border self-start sm:self-auto ${
+                                        isExistingSelected
+                                          ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-300'
+                                          : isCreateNewSelected
+                                          ? 'bg-amber-950/80 border-[#F5C563]/60 text-[#F5C563]'
+                                          : isExcluded
+                                          ? 'bg-rose-950/80 border-rose-500/50 text-rose-300'
+                                          : 'bg-[#200410] border-[#850E35]/50 text-[#FFBAC7]/70'
+                                      }`}
+                                    >
+                                      {isExistingSelected
+                                        ? `Approved: Use Existing (#${skill.selected_skill_id || '?'})`
+                                        : isCreateNewSelected
+                                        ? 'Approved: Create New Canonical Skill'
+                                        : isExcluded
+                                        ? 'Decision: Excluded'
+                                        : 'Pending Admin Decision'}
+                                    </span>
+                                  </div>
+
+                                  {cm.alias_conflict && (
+                                    <div className="flex items-start gap-2 p-2.5 rounded-lg bg-amber-950/50 border border-amber-500/40 text-[11px] text-amber-200">
+                                      <AlertCircle size={13} className="text-amber-400 shrink-0 mt-0.5" />
+                                      <span>
+                                        Alias conflict detected
+                                        {Array.isArray(cm.conflicting_aliases) && cm.conflicting_aliases.length > 0
+                                          ? `: extracted alias(es) [${cm.conflicting_aliases.join(', ')}] map to other canonical skills.`
+                                          : '.'}{' '}
+                                        Verify canonical selection before approving.
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {cm.match_status === 'ambiguous' && (
+                                    <p className="text-[11px] text-amber-200 font-medium">
+                                      Multiple canonical skills matched. Select one candidate below or explicitly choose Create New Skill.
+                                    </p>
+                                  )}
+
+                                  {candidates.length > 0 && (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] font-semibold text-[#FFBAC7]/80">
+                                        Canonical Candidates ({candidates.length}):
+                                      </p>
+                                      <div className="flex flex-wrap gap-2">
+                                        {candidates.map((cand) => {
+                                          const isChosen =
+                                            isExistingSelected &&
+                                            Number(skill.selected_skill_id) === Number(cand.skill_id);
+                                          return (
+                                            <button
+                                              key={`${skill.temp_id}-cand-${cand.skill_id}`}
+                                              type="button"
+                                              disabled={hasEvidenceBlock}
+                                              onClick={() => handleJdSelectCandidate(skill.temp_id, cand.skill_id)}
+                                              className={`px-3 py-1.5 rounded-xl border text-left text-[11px] transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                                isChosen
+                                                  ? 'bg-emerald-950/90 border-emerald-400 text-emerald-200 ring-1 ring-emerald-400'
+                                                  : 'bg-[#200410] hover:bg-[#2F0619] border-[#850E35]/60 text-[#FFBAC7]'
+                                              }`}
+                                            >
+                                              <span className="font-mono font-bold text-white">
+                                                #{cand.skill_id}
+                                              </span>{' '}
+                                              — <span className="font-semibold">{cand.skill_name}</span>
+                                              {(cand.skill_type || cand.skill_category) && (
+                                                <span className="text-[#FFBAC7]/60 ml-1">
+                                                  ({[cand.skill_type, cand.skill_category].filter(Boolean).join(' · ')})
+                                                </span>
+                                              )}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                                    <button
+                                      type="button"
+                                      disabled={hasEvidenceBlock}
+                                      onClick={() => handleJdDecisionChange(skill.temp_id, 'use_existing')}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                        isExistingSelected
+                                          ? 'bg-emerald-600 border-emerald-400 text-slate-950'
+                                          : 'bg-[#200410] hover:bg-emerald-950/60 border-[#850E35]/60 text-emerald-300'
+                                      }`}
+                                    >
+                                      <Check size={13} />
+                                      <span>
+                                        {cm.matched_skill_id && cm.match_status !== 'ambiguous'
+                                          ? `Confirm Existing (#${skill.selected_skill_id || cm.matched_skill_id})`
+                                          : 'Use Existing Canonical Skill'}
+                                      </span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      disabled={hasEvidenceBlock || cm.match_status === 'exact'}
+                                      title={
+                                        cm.match_status === 'exact'
+                                          ? 'Exact canonical match already exists.'
+                                          : 'Approve creation of a new canonical skill.'
+                                      }
+                                      onClick={() => handleJdDecisionChange(skill.temp_id, 'create_new')}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                        isCreateNewSelected
+                                          ? 'bg-[#F5C563] border-[#FCE19C] text-[#2B0712]'
+                                          : 'bg-[#200410] hover:bg-[#36081B] border-[#850E35]/60 text-[#F5C563]'
+                                      }`}
+                                    >
+                                      <Plus size={13} />
+                                      <span>Create New Skill</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleJdDecisionChange(skill.temp_id, 'exclude')}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                                        isExcluded
+                                          ? 'bg-rose-600 border-rose-400 text-white'
+                                          : 'bg-[#200410] hover:bg-rose-950/60 border-[#850E35]/60 text-rose-300'
+                                      }`}
+                                    >
+                                      <Trash2 size={13} />
+                                      <span>Exclude</span>
+                                    </button>
+
+                                    {skill.decision !== null && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleJdDecisionChange(skill.temp_id, null)}
+                                        className="px-2.5 py-1.5 rounded-xl border border-[#850E35]/40 text-[11px] font-semibold text-[#FFBAC7]/70 hover:text-white hover:bg-[#290516] transition-colors cursor-pointer"
+                                      >
+                                        Clear Decision
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {isExistingSelected && (
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#850E35]/30 text-[11px]">
+                                      <span className="text-emerald-200/85">
+                                        Linked to canonical skill <strong>#{skill.selected_skill_id || 'Unselected'}</strong>. Existing canonical name, type, category, and description are preserved without overwriting.
+                                      </span>
+                                      <div className="flex items-center gap-2 shrink-0">
+                                        <label className="text-[#FFBAC7]/70 whitespace-nowrap">
+                                          Override Skill ID:
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          value={
+                                            skill.custom_skill_id_input !== ''
+                                              ? skill.custom_skill_id_input
+                                              : skill.selected_skill_id || ''
+                                          }
+                                          onChange={(e) =>
+                                            handleJdCustomSkillIdChange(skill.temp_id, e.target.value)
+                                          }
+                                          aria-invalid={!skill.selected_skill_id ? 'true' : 'false'}
+                                          placeholder="Canonical ID"
+                                          className="w-28 px-2.5 py-1 rounded-lg bg-[#140209] border border-[#850E35]/60 text-white font-mono text-xs focus:outline-none focus:border-emerald-400"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Category & Optional Section Name */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div>
+                                    <label className="block text-[11px] font-semibold text-[#FFBAC7]/70 mb-1">
+                                      Skill Category {isCreateNewSelected && <span className="text-rose-400">*</span>}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={skill.skill_category || ''}
+                                      readOnly={isExistingSelected}
+                                      onChange={(e) =>
+                                        handleSkillChange(skill.temp_id, 'skill_category', e.target.value)
+                                      }
+                                      aria-invalid={
+                                        isCreateNewSelected && !String(skill.skill_category || '').trim()
+                                          ? 'true'
+                                          : 'false'
+                                      }
+                                      placeholder={
+                                        isExistingSelected
+                                          ? 'Preserved from existing canonical skill'
+                                          : 'e.g. Cloud Infrastructure'
+                                      }
+                                      className={`w-full px-3 py-1.5 rounded-xl bg-[#140209] border text-xs focus:outline-none ${
+                                        isExistingSelected
+                                          ? 'border-[#850E35]/30 text-[#FFBAC7]/60 cursor-not-allowed'
+                                          : isCreateNewSelected && !String(skill.skill_category || '').trim()
+                                          ? 'border-rose-500 text-[#FFA8B8]'
+                                          : 'border-[#850E35]/40 text-[#FFA8B8] focus:border-[#C73659]'
+                                      }`}
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="block text-[11px] font-semibold text-[#FFBAC7]/70 mb-1">
+                                      Section Name (Optional, reviewed)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      maxLength={255}
+                                      value={skill.section_name || ''}
+                                      onChange={(e) =>
+                                        handleSkillChange(skill.temp_id, 'section_name', e.target.value)
+                                      }
+                                      placeholder="e.g. Requirements, Responsibilities (optional)"
+                                      className="w-full px-3 py-1.5 rounded-xl bg-[#140209] border border-[#850E35]/40 text-xs text-[#FFA8B8] focus:outline-none focus:border-[#C73659]"
+                                    />
+                                  </div>
+                                </div>
+
+                                {/* Description */}
+                                <div>
+                                  <label className="block text-[11px] font-semibold text-[#FFBAC7]/70 mb-1">
+                                    Description {isCreateNewSelected && <span className="text-rose-400">*</span>}
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={skill.description || ''}
+                                    readOnly={isExistingSelected}
+                                    onChange={(e) =>
+                                      handleSkillChange(skill.temp_id, 'description', e.target.value)
+                                    }
+                                    aria-invalid={
+                                      isCreateNewSelected && !String(skill.description || '').trim()
+                                        ? 'true'
+                                        : 'false'
+                                    }
+                                    placeholder={
+                                      isExistingSelected
+                                        ? 'Preserved from existing canonical skill'
+                                        : 'Concise canonical skill description...'
+                                    }
+                                    className={`w-full px-3 py-1.5 rounded-xl bg-[#140209] border text-xs leading-relaxed resize-y focus:outline-none ${
+                                      isExistingSelected
+                                        ? 'border-[#850E35]/30 text-white/60 cursor-not-allowed'
+                                        : isCreateNewSelected && !String(skill.description || '').trim()
+                                        ? 'border-rose-500 text-white/90'
+                                        : 'border-[#850E35]/40 text-white/90 focus:border-[#C73659]'
+                                    }`}
+                                  />
+                                </div>
+
+                                {/* Aliases */}
+                                <div>
+                                  <label className="block text-[11px] font-semibold text-[#FFBAC7]/70 mb-1">
+                                    Aliases (comma-separated; non-conflicting aliases only)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={(skill.aliases || []).join(', ')}
+                                    onChange={(e) => {
+                                      const parsed = e.target.value
+                                        .split(',')
+                                        .map((a) => a.trim())
+                                        .filter(Boolean);
+                                      handleSkillChange(skill.temp_id, 'aliases', parsed);
+                                    }}
+                                    placeholder="e.g. K8s, Docker Engine"
+                                    className="w-full px-3 py-1.5 rounded-xl bg-[#140209] border border-[#850E35]/40 text-xs text-[#FFA8B8] focus:outline-none focus:border-[#C73659]"
+                                  />
+                                </div>
+
+                                {/* Preserved Read-Only Source Evidence */}
+                                <div className="space-y-2 pt-1 border-t border-[#850E35]/25">
+                                  <div>
+                                    <label className="block text-[11px] font-semibold text-[#FFBAC7]/70 mb-1">
+                                      Original Evidence Phrase (Preserved Read-Only)
+                                    </label>
+                                    <div className="px-3 py-1.5 rounded-xl bg-[#120208] border border-[#850E35]/40 text-xs text-[#FFA8B8] font-mono">
+                                      {skill.raw_phrase ? (
+                                        skill.raw_phrase
+                                      ) : (
+                                        <span className="italic text-rose-300">(Empty raw_phrase)</span>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <div className="flex items-center justify-between text-[11px]">
+                                      <label className="font-semibold text-[#FFBAC7]/70">
+                                        Supporting Evidence Quote (Preserved Read-Only)
+                                      </label>
+                                      {skill.quote_validation_status === 'page_mismatch' ||
+                                      (skill.verified_page_number &&
+                                        skill.verified_page_number !== skill.page_number) ? (
+                                        <span className="inline-flex items-center gap-1 text-amber-300 font-mono text-[10px] bg-amber-950/60 border border-amber-500/40 px-2 py-0.5 rounded-md">
+                                          <Info size={11} />
+                                          Stated: p.{skill.page_number} → Verified: p.{skill.verified_page_number}
+                                        </span>
+                                      ) : skill.quote_validation_status === 'exact_page_match' ? (
+                                        <span className="inline-flex items-center gap-1 text-emerald-300 font-mono text-[10px] bg-emerald-950/60 border border-emerald-500/40 px-2 py-0.5 rounded-md">
+                                          <CheckCircle2 size={11} />
+                                          Verified on p.{skill.verified_page_number ?? skill.page_number}
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1 text-rose-300 font-mono text-[10px] bg-rose-950/60 border border-rose-500/40 px-2 py-0.5 rounded-md">
+                                          <AlertCircle size={11} />
+                                          Quote unverified in text
+                                        </span>
+                                      )}
+                                    </div>
+                                    <blockquote className="px-3 py-2 rounded-xl bg-[#120208] border border-[#850E35]/45 text-xs text-white/90 font-mono leading-relaxed select-text">
+                                      {skill.evidence_quote ? (
+                                        skill.evidence_quote
+                                      ) : (
+                                        <span className="italic text-rose-300">(Empty evidence_quote)</span>
+                                      )}
+                                    </blockquote>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          }
 
                           return (
                             <div
@@ -1785,9 +2742,9 @@ export default function ExtractSkillsModal({
               )}
 
               {/* =====================================================
-                  TAB 3: OCCUPATION / ROLE (PART 3)
+                  TAB 3: OCCUPATION / ROLE (PART 3 - QF ONLY)
               ====================================================== */}
-              {activeTab === 'occupations' && (
+              {!isJdMode && activeTab === 'occupations' && (
                 <div className="space-y-4">
                   <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-[#200410] border border-[#850E35]/40 text-xs">
                     <div className="space-y-0.5">
@@ -1931,7 +2888,30 @@ export default function ExtractSkillsModal({
           {/* Status info on the left */}
           <div className="flex items-center gap-2 text-xs text-[#FFBAC7]/70">
             {activeTab === 'skills' ? (
-              isSkillsSaved ? (
+              isJdMode ? (
+                saveSummary ? (
+                  <span className="flex items-center gap-1.5 text-emerald-300 font-semibold">
+                    <CheckCircle2 size={14} className="text-emerald-400" />
+                    <span>
+                      Saved: {saveSummary.evidence_inserted ?? 0} evidence • {saveSummary.reused_skills_count ?? 0} reused • {saveSummary.new_skills_created ?? 0} new • {saveSummary.duplicates_skipped ?? 0} skipped • {saveSummary.excluded_count ?? 0} excluded
+                    </span>
+                  </span>
+                ) : isSkillsExtracted ? (
+                  <span className="flex items-center gap-1.5 text-[#F5C563] font-semibold">
+                    <BookmarkCheck size={14} className="text-[#F5C563]" />
+                    <span>
+                      {jdStats.decided} decided ({jdStats.pending} pending review)
+                    </span>
+                  </span>
+                ) : isExtractingSkills ? (
+                  <span className="flex items-center gap-1.5 text-[#F5C563] font-semibold">
+                    <Loader2 size={14} className="animate-spin text-[#F5C563]" />
+                    <span>Extraction in progress...</span>
+                  </span>
+                ) : (
+                  <span>Select an AI model to extract JD skills.</span>
+                )
+              ) : isSkillsSaved ? (
                 <span className="flex items-center gap-1.5 text-emerald-300 font-semibold">
                   <CheckCircle2 size={14} className="text-emerald-400" />
                   <span>
@@ -1951,6 +2931,8 @@ export default function ExtractSkillsModal({
               ) : (
                 <span>Submit occupations to unlock skill extraction.</span>
               )
+            ) : isJdMode ? (
+              <span>Viewing cleaned Job Description PDF text (read-only).</span>
             ) : isSubmitted ? (
               isOccupationsSaved ? (
                 <span className="flex items-center gap-1.5 text-emerald-300 font-semibold">
@@ -1988,9 +2970,9 @@ export default function ExtractSkillsModal({
                     <button
                       type="button"
                       onClick={handleStartSkillExtraction}
-                      disabled={!isSubmitted || !selectedModel || isExtractingSkills}
+                      disabled={(!isJdMode && !isSubmitted) || !selectedModel || isExtractingSkills}
                       title={
-                        !isSubmitted
+                        !isJdMode && !isSubmitted
                           ? 'Submit reviewed occupations first'
                           : !selectedModel
                           ? 'Select an AI model above to enable extraction'
@@ -2052,18 +3034,24 @@ export default function ExtractSkillsModal({
                         type="button"
                         onClick={handleSaveSkills}
                         disabled={
-                          isSavingSkills ||
-                          isSkillsSaved ||
-                          !isSkillsExtracted ||
-                          extractedSkills.length === 0
+                          isJdMode
+                            ? isSavingSkills || !isSkillsExtracted || jdStats.decided === 0
+                            : isSavingSkills ||
+                              isSkillsSaved ||
+                              !isSkillsExtracted ||
+                              extractedSkills.length === 0
                         }
                         title={
-                          isSkillsSaved
+                          isJdMode
+                            ? jdStats.decided === 0
+                              ? 'Approve or exclude at least one item before saving.'
+                              : `Save ${jdStats.decided} reviewed JD decision(s) to database`
+                            : isSkillsSaved
                             ? 'All reviewed skills and evidence have been saved to the database.'
                             : 'Save reviewed skills and evidence to database'
                         }
                         className={`inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl text-xs font-extrabold tracking-wide shadow-md transition-all ${
-                          isSkillsSaved
+                          !isJdMode && isSkillsSaved
                             ? 'bg-emerald-950/70 border border-emerald-500/50 text-emerald-300 opacity-90 cursor-not-allowed pointer-events-none shadow-none'
                             : isSavingSkills
                             ? 'bg-emerald-600/80 border border-emerald-400/60 text-white opacity-70 cursor-not-allowed'
@@ -2075,7 +3063,7 @@ export default function ExtractSkillsModal({
                             <Loader2 size={15} className="animate-spin text-white" />
                             <span>Saving Skills...</span>
                           </>
-                        ) : isSkillsSaved ? (
+                        ) : !isJdMode && isSkillsSaved ? (
                           <>
                             <CheckCircle2 size={15} className="text-emerald-400" />
                             <span>Saved to Database</span>
@@ -2083,7 +3071,9 @@ export default function ExtractSkillsModal({
                         ) : (
                           <>
                             <Check size={15} />
-                            <span>Save Skills</span>
+                            <span>
+                              {isJdMode ? `Save Approved Decisions (${jdStats.decided})` : 'Save Skills'}
+                            </span>
                           </>
                         )}
                       </button>
@@ -2091,6 +3081,15 @@ export default function ExtractSkillsModal({
                   </>
                 )}
               </>
+            ) : isJdMode ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('skills')}
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#F5C563] via-[#E8B145] to-[#D99B26] hover:brightness-105 border border-[#FCE19C]/60 text-[#2B0712] text-xs font-extrabold tracking-wide transition-all shadow-md active:scale-95 cursor-pointer"
+              >
+                <Sparkles size={15} className="text-[#590922]" />
+                <span>Go to Skill Extraction</span>
+              </button>
             ) : (
               <>
                 {/* Primary Action 1: Submit / Update Occupations */}

@@ -1026,3 +1026,154 @@ export async function deleteJobDescription(jobDescriptionId) {
   return data;
 }
 
+/**
+ * 24. Retrieve extracted page text and metadata for a Job Description PDF.
+ * GET /api/admin/job-descriptions/{job_description_id}/text-preview
+ */
+export async function getJobDescriptionTextPreview(jdId, page = null) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const queryString = page ? `?page=${encodeURIComponent(page)}` : '';
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/text-preview${queryString}`,
+    { headers }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to preview job description text.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 25. Start a background LLM skill extraction job for a Job Description PDF.
+ * POST /api/admin/job-descriptions/{job_description_id}/extract-skills
+ */
+export async function startJobDescriptionSkillExtraction(jdId, dryRun = false, modelKey = null) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const queryParams = new URLSearchParams({ dry_run: String(Boolean(dryRun)) });
+  if (modelKey) {
+    queryParams.append('model_key', modelKey);
+  }
+
+  const body = modelKey
+    ? JSON.stringify({ model_key: modelKey, dry_run: Boolean(dryRun) })
+    : JSON.stringify({ dry_run: Boolean(dryRun) });
+
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/extract-skills?${queryParams.toString()}`,
+    {
+      method: 'POST',
+      headers,
+      body,
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to start job description skill extraction.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 26. Retrieve the latest extraction job status for a Job Description.
+ * GET /api/admin/job-descriptions/{job_description_id}/extraction-status
+ */
+export async function getJobDescriptionExtractionStatus(jdId) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/extraction-status`,
+    { headers }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to fetch job description extraction status.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 27. Save explicitly reviewed and approved Job Description skill decisions & evidence.
+ * POST /api/admin/job-descriptions/{job_description_id}/save-skills
+ * @param {number} jdId
+ * @param {Array<Object>|Object} skillsOrPayload - Array of decision items or full { job_id, items } payload
+ * @param {string|null} [jobId=null]
+ * @returns {Promise<{ success: boolean, message: string, job_description_id: number, evidence_inserted: number, reused_skills_count: number, new_skills_created: number, duplicates_skipped: number, excluded_count: number, warnings: Array<string> }>}
+ */
+export async function saveJobDescriptionSkills(jdId, skillsOrPayload, jobId = null) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  const requestBody = Array.isArray(skillsOrPayload)
+    ? { job_id: jobId || null, items: skillsOrPayload }
+    : {
+        job_id: skillsOrPayload?.job_id ?? jobId ?? null,
+        items: Array.isArray(skillsOrPayload?.items) ? skillsOrPayload.items : [],
+      };
+
+  const response = await fetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/save-skills`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(requestBody),
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    let errorMsg = 'Failed to save job description skills and evidence.';
+    if (Array.isArray(data?.detail)) {
+      errorMsg = data.detail
+        .map((entry) => entry?.msg || entry?.message || JSON.stringify(entry))
+        .join('; ');
+    } else if (typeof data?.detail === 'string' && data.detail.trim()) {
+      errorMsg = data.detail;
+    } else if (typeof data?.message === 'string' && data.message.trim()) {
+      errorMsg = data.message;
+    }
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+
+  return data;
+}
+

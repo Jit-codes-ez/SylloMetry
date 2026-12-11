@@ -65,7 +65,10 @@ from app.schemas.job_descriptions import (
     JobDescriptionDeleteResponse,
     JobDescriptionDownloadResponse,
     JobDescriptionListResponse,
+    JobDescriptionTextPreviewResponse,
     JobDescriptionUploadResponse,
+    SaveJobDescriptionSkillsRequest,
+    SaveJobDescriptionSkillsResponse,
 )
 from app.services.admin_service import AdminService
 from app.services.industry_storage_service import IndustryStorageService
@@ -81,7 +84,10 @@ from app.services.pdf_extraction_service import (
     get_document_text_preview,
 )
 from app.services.occupation_extraction_service import save_document_occupations_batch
-from app.services.skill_saving_service import SkillSavingService
+from app.services.skill_saving_service import (
+    SkillSavingService,
+    enrich_jd_job_with_canonical_matches,
+)
 from app.services.skill_extraction_service import (
     create_job_record,
     get_job_record,
@@ -93,6 +99,8 @@ from app.services.skill_extraction_service import (
 from app.services.industry_review_service import IndustryReviewService
 from app.services.industry_approval_service import IndustryApprovalService
 from app.services.review_session_store import (
+    SOURCE_INDUSTRY,
+    SOURCE_JOB_DESCRIPTION,
     get_latest_job_for_document,
     get_review_session_by_document,
 )
@@ -638,6 +646,26 @@ async def list_gemini_models(
     )
 
 
+def _resolve_validated_extraction_model(
+    payload: Optional[ExtractSkillsRequest],
+    model_key: Optional[str],
+):
+    """Shared model selection and allowlist validation for QF and JD extraction endpoints."""
+    req_model_key = (payload.model_key if payload and payload.model_key else None) or model_key
+    if not req_model_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A supported AI model must be explicitly selected before starting skill extraction.",
+        )
+    try:
+        return validate_model_key(req_model_key)
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(ve),
+        )
+
+
 # ==============================================================================
 # Endpoint 20: Start Skill Extraction Background Job
 # POST /api/admin/industry-documents/{document_id}/extract-skills
@@ -665,23 +693,10 @@ async def extract_skills(
         )
 
     # 1. Resolve and strictly validate requested AI model against allowlist
-    req_model_key = (payload.model_key if payload and payload.model_key else None) or model_key
-    if not req_model_key:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A supported AI model must be explicitly selected before starting skill extraction.",
-        )
+    model_cfg = _resolve_validated_extraction_model(payload, model_key)
 
-    try:
-        model_cfg = validate_model_key(req_model_key)
-    except ValueError as ve:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(ve),
-        )
-
-    # 2. Prevent concurrent / duplicate extraction executions on the same document
-    if is_job_running_for_document(document_id):
+    # 2. Prevent concurrent / duplicate extraction executions on the same QF document
+    if is_job_running_for_document(document_id, source_type=SOURCE_INDUSTRY):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"An extraction job is already in progress for document ID {document_id}. Please wait for it to complete.",
@@ -727,6 +742,7 @@ async def extract_skills(
         model_id=model_cfg.model_id,
         selected_model=model_cfg.display_name,
         admin_email=current_admin.email,
+        source_type=SOURCE_INDUSTRY,
     )
     background_tasks.add_task(
         run_skill_extraction_job,
@@ -736,6 +752,7 @@ async def extract_skills(
         model_key=model_cfg.model_key,
         model_id=model_cfg.model_id,
         admin_email=current_admin.email,
+        source_type=SOURCE_INDUSTRY,
     )
 
     ext_method = get_extraction_method_for_model(model_cfg.model_id)
@@ -743,6 +760,7 @@ async def extract_skills(
         job_id=job_id,
         status="running",
         document_id=document_id,
+        source_type=SOURCE_INDUSTRY,
         dry_run=is_dry_run,
         message=f"Skill extraction job initiated in background using {model_cfg.display_name} ({'DRY RUN' if is_dry_run else 'FOR REVIEW'}).",
         selected_model=model_cfg.display_name,
@@ -772,6 +790,8 @@ async def get_extraction_job_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Extraction job '{job_id}' not found.",
         )
+    if job.get("source_type") == SOURCE_JOB_DESCRIPTION:
+        job = enrich_jd_job_with_canonical_matches(job)
     return JobStatusResponse(**job)
 
 
@@ -1240,6 +1260,153 @@ async def delete_job_description_endpoint(
 ) -> JobDescriptionDeleteResponse:
     return jd_service.delete_job_description(
         job_description_id=job_description_id,
+        current_admin=current_admin,
+    )
+
+
+# ==============================================================================
+# Endpoint 38: Preview Extracted Text for Job Description PDF
+# GET /api/admin/job-descriptions/{job_description_id}/text-preview
+# ==============================================================================
+@router.get(
+    "/job-descriptions/{job_description_id}/text-preview",
+    response_model=JobDescriptionTextPreviewResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Preview Extracted Text for Job Description PDF",
+    description="Retrieves original JD PDF from private Storage and extracts cleaned page text using shared PyMuPDF engine without invoking an LLM.",
+)
+async def preview_job_description_text(
+    job_description_id: int,
+    page: Optional[int] = Query(None, ge=1, description="Optional 1-based page number to inspect"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> JobDescriptionTextPreviewResponse:
+    return jd_service.get_text_preview(
+        job_description_id=job_description_id,
+        page=page,
+    )
+
+
+# ==============================================================================
+# Endpoint 39: Start LLM Skill Extraction Job for Job Description PDF
+# POST /api/admin/job-descriptions/{job_description_id}/extract-skills
+# ==============================================================================
+@router.post(
+    "/job-descriptions/{job_description_id}/extract-skills",
+    response_model=JobStartResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Initiate Job Description LLM Skill Extraction Job",
+    description="Starts a background skill extraction job for a Job Description PDF using the JD system instruction without requiring occupation mappings.",
+)
+async def extract_job_description_skills(
+    job_description_id: int,
+    background_tasks: BackgroundTasks,
+    payload: Optional[ExtractSkillsRequest] = None,
+    model_key: Optional[str] = Query(None, description="Allowlisted model key (e.g. 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gpt-oss-120b')"),
+    dry_run: bool = Query(False, description="When true, executes extraction without retaining staging session"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> JobStartResponse:
+    model_cfg = _resolve_validated_extraction_model(payload, model_key)
+    jd_item = jd_service.get_job_description_item(job_description_id)
+
+    if is_job_running_for_document(jd_item.job_description_id, source_type=SOURCE_JOB_DESCRIPTION):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An extraction job is already in progress for job description ID {jd_item.job_description_id}. Please wait for it to complete.",
+        )
+
+    is_dry_run = (payload.dry_run if payload else False) or dry_run
+    job_id = str(uuid.uuid4())
+
+    create_job_record(
+        job_id=job_id,
+        document_id=jd_item.job_description_id,
+        dry_run=is_dry_run,
+        model_key=model_cfg.model_key,
+        model_id=model_cfg.model_id,
+        selected_model=model_cfg.display_name,
+        admin_email=current_admin.email,
+        source_type=SOURCE_JOB_DESCRIPTION,
+    )
+    background_tasks.add_task(
+        run_skill_extraction_job,
+        job_id=job_id,
+        document_id=jd_item.job_description_id,
+        dry_run=is_dry_run,
+        model_key=model_cfg.model_key,
+        model_id=model_cfg.model_id,
+        admin_email=current_admin.email,
+        source_type=SOURCE_JOB_DESCRIPTION,
+    )
+
+    ext_method = get_extraction_method_for_model(model_cfg.model_id)
+    return JobStartResponse(
+        job_id=job_id,
+        status="running",
+        document_id=jd_item.job_description_id,
+        source_type=SOURCE_JOB_DESCRIPTION,
+        dry_run=is_dry_run,
+        message=f"Job Description skill extraction initiated in background using {model_cfg.display_name}.",
+        selected_model=model_cfg.display_name,
+        model_key=model_cfg.model_key,
+        extraction_method=ext_method,
+    )
+
+
+# ==============================================================================
+# Endpoint 40: Get Job Description Extraction Job Status
+# GET /api/admin/job-descriptions/{job_description_id}/extraction-status
+# ==============================================================================
+@router.get(
+    "/job-descriptions/{job_description_id}/extraction-status",
+    status_code=status.HTTP_200_OK,
+    summary="Get Job Description Extraction Status",
+    description="Returns the latest source-isolated extraction job status and staged skills for a Job Description.",
+)
+async def get_job_description_extraction_status(
+    job_description_id: int,
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    jd_service: JobDescriptionService = Depends(get_job_description_service),
+) -> Dict[str, Any]:
+    jd_item = jd_service.get_job_description_item(job_description_id)
+    latest_job = get_latest_job_for_document(
+        jd_item.job_description_id,
+        source_type=SOURCE_JOB_DESCRIPTION,
+    )
+    if latest_job:
+        latest_job = enrich_jd_job_with_canonical_matches(latest_job)
+    return {
+        "job_description_id": jd_item.job_description_id,
+        "source_type": SOURCE_JOB_DESCRIPTION,
+        "latest_job": latest_job,
+    }
+
+
+# ==============================================================================
+# Endpoint 41: Approve & Save Job Description Skills and Evidence
+# POST /api/admin/job-descriptions/{job_description_id}/save-skills
+# ==============================================================================
+@router.post(
+    "/job-descriptions/{job_description_id}/save-skills",
+    response_model=SaveJobDescriptionSkillsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Approve and Save Job Description Skills and Evidence",
+    description=(
+        "Validates explicit per-item admin approval decisions against staged JD extraction results, "
+        "resolves or creates canonical skills in public.skills, and persists verified evidence rows "
+        "to public.job_description_skill_evidence."
+    ),
+)
+async def save_job_description_skills(
+    job_description_id: int,
+    payload: SaveJobDescriptionSkillsRequest,
+    current_admin: SafeAdmin = Depends(get_current_admin),
+) -> SaveJobDescriptionSkillsResponse:
+    saving_service = SkillSavingService()
+    return saving_service.save_job_description_skills(
+        job_description_id=job_description_id,
+        payload=payload,
         current_admin=current_admin,
     )
 

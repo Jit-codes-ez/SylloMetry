@@ -39,7 +39,12 @@ from app.schemas.skill_extraction import (
 )
 from app.services.pdf_extraction_service import extract_pages
 from app.services.review_session_store import (
+    SOURCE_INDUSTRY,
+    SOURCE_JOB_DESCRIPTION,
     get_extraction_job,
+    get_running_job_for_source,
+    make_source_key,
+    normalize_source_type,
     save_extraction_job,
     update_job_progress as store_update_job_progress,
 )
@@ -270,16 +275,60 @@ def get_extraction_method(model_id: Optional[str] = None) -> str:
 # 1. Job Management (Persisted in SQLite and cached in-memory)
 # -----------------------------------------------------------------------------
 
-def is_job_running_for_document(document_id: int) -> bool:
+def _resolve_jd_raw_phrase(
+    raw_phrase: str,
+    evidence_quote: str,
+    quote_status: str,
+) -> Tuple[str, bool, List[str]]:
     """
-    Checks if an extraction job is currently in progress for the specified document
-    to prevent accidental duplicate extractions.
+    Ensures extracted JD items have a non-empty source-supported `raw_phrase`,
+    or flags the item for review when neither `raw_phrase` nor a verified quote exists.
+    Never invents unsupported text.
     """
+    cleaned = (raw_phrase or "").strip()
+    if cleaned:
+        return cleaned, False, []
+
+    verified_quote = (evidence_quote or "").strip()
+    if quote_status in ("exact_page_match", "page_mismatch") and verified_quote:
+        return verified_quote[:255], False, []
+
+    return (
+        "",
+        True,
+        ["Missing raw_phrase and evidence quote could not be verified in source text."],
+    )
+
+
+def _load_source_pages(document_id: int, source_type: str) -> List[Dict[str, Any]]:
+    """Loads PyMuPDF-extracted PDF pages cleanly for either industry QF or JD source."""
+    if source_type == SOURCE_JOB_DESCRIPTION:
+        from app.services.job_description_service import JobDescriptionService
+
+        return JobDescriptionService().extract_jd_pages(document_id)
+    return extract_pages(document_id)
+
+
+def is_job_running_for_document(
+    document_id: int,
+    source_type: str = SOURCE_INDUSTRY,
+) -> bool:
+    """
+    Checks both in-memory cache and SQLite staging store whether an extraction job
+    is currently running for the given `(source_type, document_id)` pair.
+    """
+    norm_source = normalize_source_type(source_type)
     with _jobs_lock:
         for job in _jobs.values():
-            if job.get("document_id") == document_id and job.get("status") in ("in_progress", "running"):
+            if (
+                job.get("source_type", SOURCE_INDUSTRY) == norm_source
+                and job.get("document_id") == document_id
+                and job.get("status") in ("in_progress", "running")
+            ):
                 return True
-    return False
+
+    active_db_job = get_running_job_for_source(document_id, source_type=norm_source)
+    return bool(active_db_job)
 
 
 def create_job_record(
@@ -290,13 +339,18 @@ def create_job_record(
     model_id: str = "gemini-3.5-flash-lite",
     selected_model: str = "Gemini 3.5 Flash-Lite",
     admin_email: Optional[str] = None,
+    source_type: str = SOURCE_INDUSTRY,
 ) -> Dict[str, Any]:
-    """Initializes and registers a new extraction job in memory and persistent SQLite store."""
+    """Initializes and registers a new source-isolated extraction job in memory and SQLite."""
+    norm_source = normalize_source_type(source_type)
+    source_key = make_source_key(document_id, norm_source)
     extraction_method = get_extraction_method_for_model(model_id, PROMPT_VERSION)
     record = {
         "job_id": job_id,
         "status": "in_progress",
         "document_id": document_id,
+        "source_type": norm_source,
+        "source_key": source_key,
         "dry_run": dry_run,
         "model_key": model_key,
         "model_id": model_id,
@@ -326,13 +380,52 @@ def create_job_record(
         processed_windows=0,
         current_step="Initializing extraction...",
         summary_data={
+            "source_type": norm_source,
             "model_key": model_key,
             "model_id": model_id,
             "selected_model": selected_model,
             "extraction_method": extraction_method,
         },
+        source_type=norm_source,
     )
     return record
+
+
+def _is_job_cancelled(job_id: str) -> bool:
+    """Checks in-memory cache and SQLite store whether a job has been cancelled."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and job.get("status") == "cancelled":
+            return True
+    db_job = get_extraction_job(job_id)
+    return bool(db_job and db_job.get("status") == "cancelled")
+
+
+def cancel_job_record(job_id: str) -> Optional[Dict[str, Any]]:
+    """Marks a running extraction job as cancelled in memory and SQLite staging."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and job.get("status") in ("in_progress", "running"):
+            job["status"] = "cancelled"
+            job["error"] = "Extraction job was cancelled."
+            job["progress"]["current_step"] = "Extraction cancelled."
+    db_job = get_extraction_job(job_id)
+    if db_job and db_job.get("status") in ("in_progress", "running"):
+        save_extraction_job(
+            job_id=job_id,
+            document_id=db_job["document_id"],
+            status="cancelled",
+            total_windows=db_job.get("total_windows", 0),
+            processed_windows=db_job.get("processed_windows", 0),
+            failed_windows=db_job.get("failed_windows", []),
+            items_count=db_job.get("items_count", 0),
+            current_step="Extraction cancelled.",
+            extraction_data=db_job.get("extraction_data", []),
+            summary_data=db_job.get("summary_data", {}),
+            error="Extraction job was cancelled.",
+            source_type=db_job.get("source_type", SOURCE_INDUSTRY),
+        )
+    return get_job_record(job_id)
 
 
 def get_job_record(job_id: str) -> Optional[Dict[str, Any]]:
@@ -349,6 +442,8 @@ def get_job_record(job_id: str) -> Optional[Dict[str, Any]]:
     if not db_job:
         return None
 
+    source_type = db_job.get("source_type") or SOURCE_INDUSTRY
+
     # Reconstruct JobStatusResponse format
     summary_data = db_job.get("summary_data") or {}
     summary = ExtractionSummary(**summary_data) if "pages_total" in summary_data else None
@@ -358,15 +453,16 @@ def get_job_record(job_id: str) -> Optional[Dict[str, Any]]:
     model_key = summary_data.get("model_key") or "gemini-3.5-flash-lite"
     extraction_method = summary_data.get("extraction_method") or get_extraction_method_for_model(model_key)
 
-    # Check if a review session exists for this document
+    # Check if a review session exists for this source-scoped document (QF flow)
     session_id = None
-    try:
-        from app.services.review_session_store import get_review_session_by_document
-        sess = get_review_session_by_document(db_job["document_id"])
-        if sess:
-            session_id = sess.get("session_id")
-    except Exception:
-        pass
+    if source_type == SOURCE_INDUSTRY:
+        try:
+            from app.services.review_session_store import get_review_session_by_document
+            sess = get_review_session_by_document(db_job["document_id"], source_type=source_type)
+            if sess:
+                session_id = sess.get("session_id")
+        except Exception:
+            pass
 
     extracted_skills = db_job.get("extraction_data") or []
 
@@ -374,6 +470,7 @@ def get_job_record(job_id: str) -> Optional[Dict[str, Any]]:
         "job_id": db_job["job_id"],
         "status": db_job["status"],
         "document_id": db_job["document_id"],
+        "source_type": source_type,
         "dry_run": False,
         "selected_model": selected_model,
         "model_key": model_key,
@@ -803,19 +900,20 @@ def run_skill_extraction_job(
     model_key: str = "gemini-3.1-flash-lite",
     model_id: str = "gemini-3.1-flash-lite",
     admin_email: Optional[str] = None,
+    source_type: str = SOURCE_INDUSTRY,
 ) -> None:
     """
-    Stage 1 Pure Extraction Pipeline:
-    - Extracts PDF page text with PyMuPDF
+    Stage 1 Pure Extraction Pipeline (supports both Qualification Files & Job Descriptions):
+    - Extracts PDF page text with shared PyMuPDF engine (`extract_pages` or `extract_jd_pages`)
     - Slices document into 2-page windows
-    - Queries the selected AI model (Groq GPT-OSS 120B or Gemini) in structured JSON per window
+    - Queries the selected AI model (Groq GPT-OSS 120B or Gemini) with source-appropriate instruction
     - Programmatically validates fields and verifies evidence quotes against PDF
     - Tracks window failures and maintains complete extraction dataset
-    - NO DIRECT PERMANENT DATABASE INSERTS
-    - Persists job state in SQLite staging store
-    - Automatically initializes/updates persistent review session in Stage 2
+    - NO DIRECT PERMANENT DATABASE INSERTS (never writes to skills/skill_evidence/job_description_skill_evidence)
+    - Persists job state in source-isolated SQLite staging store (`source_key`)
     """
     start_time = time.time()
+    norm_source = normalize_source_type(source_type)
 
     # Validate model configuration and determine provider
     try:
@@ -830,13 +928,15 @@ def run_skill_extraction_job(
             document_id=document_id,
             status="failed",
             error=f"Invalid model configuration: {str(ve)}",
+            source_type=norm_source,
         )
         return
 
     extraction_method = get_extraction_method_for_model(model_id, PROMPT_VERSION)
     logger.info(
-        "Starting skill extraction job %s for document_id %d with provider=%s, model=%s (id=%s, extraction_method=%s, dry_run=%s)",
+        "Starting skill extraction job %s (%s id=%d) with provider=%s, model=%s (id=%s, extraction_method=%s, dry_run=%s)",
         job_id,
+        norm_source,
         document_id,
         provider,
         model_key,
@@ -855,6 +955,7 @@ def run_skill_extraction_job(
                 document_id=document_id,
                 status="failed",
                 error=fail_msg,
+                source_type=norm_source,
             )
             return
         try:
@@ -868,6 +969,7 @@ def run_skill_extraction_job(
                 document_id=document_id,
                 status="failed",
                 error=classified.user_message,
+                source_type=norm_source,
             )
             return
     else:
@@ -879,6 +981,7 @@ def run_skill_extraction_job(
                 document_id=document_id,
                 status="failed",
                 error=fail_msg,
+                source_type=norm_source,
             )
             return
         try:
@@ -892,33 +995,37 @@ def run_skill_extraction_job(
                 document_id=document_id,
                 status="failed",
                 error=classified.user_message,
+                source_type=norm_source,
             )
             return
 
-    # Determine document type (qualification_file vs job_description) to select category-specific instructions
-    admin_client = get_supabase_admin_client()
-    doc_type = "qualification_file"
-    if admin_client:
-        try:
-            doc_res = (
-                admin_client.table("industry_documents")
-                .select("document_type")
-                .eq("document_id", document_id)
-                .limit(1)
-                .execute()
-            )
-            if doc_res.data:
-                doc_type = doc_res.data[0].get("document_type") or "qualification_file"
-        except Exception as e:
-            logger.warning("Could not determine document_type for %d: %s", document_id, str(e))
+    # Determine document type & prompt instruction strictly from source_type
+    if norm_source == SOURCE_JOB_DESCRIPTION:
+        doc_type = "job_description"
+    else:
+        admin_client = get_supabase_admin_client()
+        doc_type = "qualification_file"
+        if admin_client:
+            try:
+                doc_res = (
+                    admin_client.table("industry_documents")
+                    .select("document_type")
+                    .eq("document_id", document_id)
+                    .limit(1)
+                    .execute()
+                )
+                if doc_res.data:
+                    doc_type = doc_res.data[0].get("document_type") or "qualification_file"
+            except Exception as e:
+                logger.warning("Could not determine document_type for %d: %s", document_id, str(e))
 
     system_instruction = get_system_instruction(doc_type)
-    logger.info("Using system instruction for document %d: %s", document_id, doc_type)
+    logger.info("Using system instruction for %s %d: %s", norm_source, document_id, doc_type)
 
-    # 1. Fetch document text per page
+    # 1. Fetch document text per page from source-appropriate PDF retrieval helper
     try:
         update_job_progress(job_id, 0, 1, "Extracting document pages with PyMuPDF...")
-        pages = extract_pages(document_id)
+        pages = _load_source_pages(document_id, norm_source)
         if not pages:
             fail_job_record(job_id, "No pages or text extracted from document.")
             save_extraction_job(
@@ -926,16 +1033,19 @@ def run_skill_extraction_job(
                 document_id=document_id,
                 status="failed",
                 error="No pages or text extracted from document.",
+                source_type=norm_source,
             )
             return
     except Exception as e:
-        logger.exception("Failed to extract pages for document %d: %s", document_id, str(e))
-        fail_job_record(job_id, f"Document page extraction failed: {str(e)}")
+        err_detail = getattr(e, "detail", None) or str(e)
+        logger.exception("Failed to extract pages for %s %d: %s", norm_source, document_id, err_detail)
+        fail_job_record(job_id, f"Document page extraction failed: {err_detail}")
         save_extraction_job(
             job_id=job_id,
             document_id=document_id,
             status="failed",
-            error=f"Document page extraction failed: {str(e)}",
+            error=f"Document page extraction failed: {err_detail}",
+            source_type=norm_source,
         )
         return
 
@@ -962,6 +1072,10 @@ def run_skill_extraction_job(
 
     # 3. Process Windows Sequentially
     for w_idx, window in enumerate(windows):
+        if _is_job_cancelled(job_id):
+            logger.info("Extraction job %s cancelled before window %d/%d.", job_id, w_idx + 1, total_windows)
+            return
+
         window_num = w_idx + 1
         page_nums = [p["page_number"] for p in window]
         page_nums_str = ", ".join(str(p) for p in page_nums)
@@ -1014,6 +1128,7 @@ def run_skill_extraction_job(
                 items_count=len(all_extracted_items),
                 current_step=f"Extraction failed: {fe.user_message}",
                 error=fe.user_message,
+                source_type=norm_source,
             )
             return
         except Exception as unexp:
@@ -1043,7 +1158,12 @@ def run_skill_extraction_job(
                 items_count=len(all_extracted_items),
                 current_step=f"Extraction failed: {classified.user_message}",
                 error=classified.user_message,
+                source_type=norm_source,
             )
+            return
+
+        if _is_job_cancelled(job_id):
+            logger.info("Extraction job %s cancelled after window %d/%d.", job_id, window_num, total_windows)
             return
 
         if llm_resp is None:
@@ -1114,6 +1234,15 @@ def run_skill_extraction_job(
                             )
                         )
 
+                needs_review = False
+                validation_warnings: List[str] = []
+                if norm_source == SOURCE_JOB_DESCRIPTION:
+                    raw_phrase, needs_review, validation_warnings = _resolve_jd_raw_phrase(
+                        raw_phrase=raw_item.raw_phrase or "",
+                        evidence_quote=evidence_quote,
+                        quote_status=quote_status,
+                    )
+
                 clean_aliases = clean_skill_aliases(raw_aliases, skill_name)
 
                 # Construct complete item representation with temporary ID & preserved confidence precision
@@ -1134,6 +1263,8 @@ def run_skill_extraction_job(
                     "confidence": round(confidence, 4),
                     "aliases": clean_aliases,
                     "extraction_method": extraction_method,
+                    "needs_review": needs_review,
+                    "validation_warnings": validation_warnings,
                 }
                 all_extracted_items.append(item_dict)
 
@@ -1156,6 +1287,10 @@ def run_skill_extraction_job(
         # Throttle between windows (~6s) to protect API limits
         if window_num < total_windows:
             time.sleep(6.0)
+
+    if _is_job_cancelled(job_id):
+        logger.info("Extraction job %s cancelled prior to finalization.", job_id)
+        return
 
     # 4. Finalize Job Status
     duration_seconds = round(time.time() - start_time, 2)
@@ -1180,9 +1315,9 @@ def run_skill_extraction_job(
         sample_rejected_items=sample_rejected_items,
     )
 
-    # 5. Initialize or update persistent review session (if not dry run)
+    # 5. Initialize or update persistent review session (Qualification Files only; JDs stay staged in SQLite)
     session_id = None
-    if not dry_run and all_extracted_items:
+    if norm_source == SOURCE_INDUSTRY and not dry_run and all_extracted_items:
         try:
             from app.services.industry_review_service import IndustryReviewService
             review_svc = IndustryReviewService()
@@ -1201,6 +1336,7 @@ def run_skill_extraction_job(
 
     # 6. Persist job record to SQLite
     summary_dump = summary.model_dump()
+    summary_dump["source_type"] = norm_source
     summary_dump["model_id"] = model_id
     summary_dump["model_key"] = model_key
     summary_dump["selected_model"] = get_model_display_name(model_key)
@@ -1217,6 +1353,7 @@ def run_skill_extraction_job(
         current_step="Extraction completed.",
         extraction_data=all_extracted_items,
         summary_data=summary_dump,
+        source_type=norm_source,
     )
 
     complete_job_record(job_id, job_status, summary, session_id=session_id, extracted_skills=all_extracted_items)
@@ -1259,8 +1396,13 @@ def retry_failed_windows_for_job(job_id: str, admin_email: Optional[str] = None)
 
     extraction_method = summary_dict.get("extraction_method") or get_extraction_method_for_model(model_id, PROMPT_VERSION)
 
+    source_type = db_job.get("source_type") or SOURCE_INDUSTRY
+    system_instruction = get_system_instruction(
+        "job_description" if source_type == SOURCE_JOB_DESCRIPTION else "qualification_file"
+    )
+
     document_id = db_job["document_id"]
-    pages = extract_pages(document_id)
+    pages = _load_source_pages(document_id, source_type)
     pages_by_num = {p["page_number"]: p for p in pages}
 
     if provider == "groq":
@@ -1293,6 +1435,7 @@ def retry_failed_windows_for_job(job_id: str, admin_email: Optional[str] = None)
                 client=client,
                 window_prompt=prompt,
                 model_id=model_id,
+                system_instruction=system_instruction,
                 max_retries=3,
             )
         except FatalExtractionError as fe:
@@ -1320,19 +1463,33 @@ def retry_failed_windows_for_job(job_id: str, admin_email: Optional[str] = None)
                 )
                 clean_aliases = clean_skill_aliases(getattr(raw_item, "aliases", []), skill_name)
 
+                raw_phrase_val = (raw_item.raw_phrase or "").strip()[:255]
+                needs_review = False
+                validation_warnings: List[str] = []
+                if source_type == SOURCE_JOB_DESCRIPTION:
+                    raw_phrase_val, needs_review, validation_warnings = _resolve_jd_raw_phrase(
+                        raw_phrase=raw_item.raw_phrase or "",
+                        evidence_quote=evidence_quote,
+                        quote_status=quote_status,
+                    )
+
                 item_dict = {
+                    "temp_id": str(uuid.uuid4()),
                     "skill_name": skill_name,
                     "skill_type": skill_type,
                     "depth_cue": (raw_item.depth_cue or "").strip().lower()[:50],
-                    "raw_phrase": (raw_item.raw_phrase or "").strip()[:255],
+                    "raw_phrase": raw_phrase_val,
                     "evidence_quote": evidence_quote,
                     "page_number": raw_item.page_number,
                     "verified_page_number": verified_page,
                     "quote_validation_status": quote_status,
                     "section_name": (raw_item.section_name or "").strip()[:255],
+                    "confidence_score": max(0.0, min(1.0, float(raw_item.confidence or 0.0))),
                     "confidence": max(0.0, min(1.0, float(raw_item.confidence or 0.0))),
                     "aliases": clean_aliases,
                     "extraction_method": extraction_method,
+                    "needs_review": needs_review,
+                    "validation_warnings": validation_warnings,
                 }
                 newly_extracted_items.append(item_dict)
 
@@ -1353,19 +1510,22 @@ def retry_failed_windows_for_job(job_id: str, admin_email: Optional[str] = None)
         failed_windows=still_failed,
         items_count=len(existing_items),
         extraction_data=existing_items,
+        source_type=source_type,
     )
 
-    # Update review session with merged items
-    from app.services.industry_review_service import IndustryReviewService
-    review_svc = IndustryReviewService()
-    review_session = review_svc.create_or_update_session_from_extraction(
-        document_id=document_id,
-        extraction_items=existing_items,
-        admin_email=admin_email,
-        job_id=job_id,
-        extraction_status=new_status,
-        failed_windows=still_failed,
-    )
+    session_id = None
+    if source_type == SOURCE_INDUSTRY:
+        from app.services.industry_review_service import IndustryReviewService
+        review_svc = IndustryReviewService()
+        review_session = review_svc.create_or_update_session_from_extraction(
+            document_id=document_id,
+            extraction_items=existing_items,
+            admin_email=admin_email,
+            job_id=job_id,
+            extraction_status=new_status,
+            failed_windows=still_failed,
+        )
+        session_id = review_session.session_id
 
     return {
         "job_id": job_id,
@@ -1373,7 +1533,7 @@ def retry_failed_windows_for_job(job_id: str, admin_email: Optional[str] = None)
         "retried_count": len(failed_windows) - len(still_failed),
         "still_failed_count": len(still_failed),
         "total_items": len(existing_items),
-        "session_id": review_session.session_id,
+        "session_id": session_id,
     }
 
 

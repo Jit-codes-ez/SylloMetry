@@ -55,6 +55,25 @@ const cleanFileName = (filename) => {
   return filename.replace(/(?:\.pdf)+$/i, '') + '.pdf';
 };
 
+// Shared date formatter for Qualification File and Job Description repositories
+const formatUploadDate = (isoDate) => {
+  if (!isoDate) return 'Unknown';
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return 'Unknown';
+  return (
+    parsed.toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    }) +
+    ' ' +
+    parsed.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  );
+};
+
 const JD_METADATA_MAX_LENGTH = 255;
 
 // Parses `Company Name--Job Title.pdf` for Job Description filename preview & validation
@@ -174,6 +193,9 @@ export default function AdminDashboard() {
 
   // Extract Skills Modal State (Qualification Files only)
   const [docToExtractSkills, setDocToExtractSkills] = useState(null);
+
+  // Extract Skills Modal State (Job Descriptions)
+  const [jdToExtractSkills, setJdToExtractSkills] = useState(null);
 
   const fileInputRef = useRef(null);
   const progressIntervalRef = useRef(null);
@@ -949,6 +971,9 @@ export default function AdminDashboard() {
     setErrorMessage(null);
     try {
       await deleteJobDescription(jd.job_description_id);
+      if (jdToExtractSkills?.job_description_id === jd.job_description_id) {
+        setJdToExtractSkills(null);
+      }
       setConfirmDeleteJdId(null);
       setUploadSuccessDoc({
         document_name: `${jd.job_title} (${jd.employer_name})`,
@@ -1865,7 +1890,6 @@ export default function AdminDashboard() {
                       <thead>
                         <tr className="border-b border-[#850E35]/30 text-[#FFA8B8] uppercase tracking-wider text-[10px]">
                           <th className="pb-3 font-bold pl-2">Document Name</th>
-                          <th className="pb-3 font-bold">Category</th>
                           <th className="pb-3 font-bold">Size</th>
                           <th className="pb-3 font-bold">Uploaded Date</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
@@ -1875,18 +1899,7 @@ export default function AdminDashboard() {
                         {paginatedFiles.map((file) => {
                           const isDownloadingThis = downloadingPath === file.storage_path;
                           const registeredDoc = registeredDocMap.get(file.storage_path);
-                          const formattedDate = file.upload_date
-                            ? new Date(file.upload_date).toLocaleDateString(undefined, {
-                                year: 'numeric',
-                                month: 'short',
-                                day: 'numeric',
-                              }) +
-                              ' ' +
-                              new Date(file.upload_date).toLocaleTimeString([], {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })
-                            : 'Unknown';
+                          const formattedDate = formatUploadDate(file.upload_date);
 
                           return (
                             <tr
@@ -1904,11 +1917,6 @@ export default function AdminDashboard() {
                                     {file.storage_path}
                                   </span>
                                 </div>
-                              </td>
-
-                              {/* Category Badge */}
-                              <td className="py-3.5 text-[#FFBAC7] font-medium whitespace-nowrap">
-                                  {CATEGORY_LABELS[file.category] || file.category}
                               </td>
 
                               {/* Size */}
@@ -2062,10 +2070,10 @@ export default function AdminDashboard() {
                     <table className="w-full text-left text-xs">
                       <thead>
                         <tr className="border-b border-[#850E35]/30 text-[#FFA8B8] uppercase tracking-wider text-[10px]">
-                          <th className="pb-3 font-bold pl-2">ID</th>
                           <th className="pb-3 font-bold">Job Title &amp; Original File</th>
                           <th className="pb-3 font-bold">Employer</th>
                           <th className="pb-3 font-bold">Size</th>
+                          <th className="pb-3 font-bold">Uploaded Date</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
                         </tr>
                       </thead>
@@ -2080,10 +2088,6 @@ export default function AdminDashboard() {
                               key={jd.job_description_id}
                               className="hover:bg-[#1E0410]/80 transition-colors group"
                             >
-                              <td className="py-3.5 pl-2 font-mono text-[11px] text-[#FFA8B8] whitespace-nowrap">
-                                #{jd.job_description_id}
-                              </td>
-
                               <td className="py-3.5 font-medium text-white">
                                 <div className="flex items-center gap-2.5 min-w-0">
                                   <FileTypeBadge ext="PDF" className="scale-75 -my-2 shrink-0" />
@@ -2109,8 +2113,24 @@ export default function AdminDashboard() {
                                 {getReadableFileSize(jd.file_size)}
                               </td>
 
+                              <td className="py-3.5 text-[#FFBAC7]/70 text-[11px] font-mono whitespace-nowrap">
+                                {formatUploadDate(jd.upload_date)}
+                              </td>
+
                               <td className="py-3.5 text-right pr-2 whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2 justify-end">
+                                  {/* Extract Skills Button */}
+                                  <button
+                                    type="button"
+                                    onClick={() => setJdToExtractSkills(jd)}
+                                    disabled={isDeletingThis}
+                                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-[#F5C563] via-[#E8B145] to-[#D99B26] hover:brightness-105 border border-[#FCE19C]/60 text-[#2B0712] text-xs font-extrabold tracking-wide shadow-md shadow-black/40 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                                    title={`Extract Skills from ${jd.job_title}`}
+                                  >
+                                    <Sparkles size={14} className="text-[#590922] fill-[#590922]/20" />
+                                    <span>Extract Skills</span>
+                                  </button>
+
                                   {/* 60-Second Signed Download */}
                                   <button
                                     type="button"
@@ -2222,11 +2242,24 @@ export default function AdminDashboard() {
       ========================================================== */}
       {docToExtractSkills && (
         <ExtractSkillsModal
+          key={`qf-${docToExtractSkills.document_id}`}
           doc={docToExtractSkills}
           document={docToExtractSkills}
           isOpen={Boolean(docToExtractSkills)}
           onClose={() => setDocToExtractSkills(null)}
           onSuccess={() => fetchRegisteredDocs()}
+        />
+      )}
+
+      {jdToExtractSkills && (
+        <ExtractSkillsModal
+          key={`jd-${jdToExtractSkills.job_description_id}`}
+          mode="job_description"
+          doc={jdToExtractSkills}
+          document={jdToExtractSkills}
+          isOpen={Boolean(jdToExtractSkills)}
+          onClose={() => setJdToExtractSkills(null)}
+          onSuccess={() => fetchJobDescriptions(jdPage, jdAppliedSearch)}
         />
       )}
     </div>

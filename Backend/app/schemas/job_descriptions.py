@@ -39,6 +39,11 @@ class JobDescriptionListResponse(BaseModel):
     success: bool = True
     job_descriptions: List[JobDescriptionItem] = Field(default_factory=list)
     total_count: int = Field(default=0, ge=0)
+    total_size_bytes: int = Field(
+        default=0,
+        ge=0,
+        description="Combined file_size in bytes across all stored job_descriptions",
+    )
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=20, ge=1)
     total_pages: int = Field(default=1, ge=1)

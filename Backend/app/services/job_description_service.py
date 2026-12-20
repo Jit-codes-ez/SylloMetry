@@ -563,6 +563,43 @@ class JobDescriptionService:
             existing_duplicates=[],
         )
 
+    def _get_total_jd_size_bytes(self, admin_client: Any) -> int:
+        """
+        Calculates total combined `file_size` across all records in `public.job_descriptions`,
+        independent of active pagination or search filters.
+        """
+        total_bytes = 0
+        page_size = 1000
+        offset = 0
+        seen_ids: set[int] = set()
+
+        while True:
+            query = admin_client.table("job_descriptions").select("job_description_id, file_size")
+            if hasattr(query, "order"):
+                query = query.order("job_description_id")
+            if hasattr(query, "range"):
+                res = query.range(offset, offset + page_size - 1).execute()
+                batch = res.data or []
+                added = 0
+                for row in batch:
+                    jd_id = row.get("job_description_id")
+                    if jd_id is not None:
+                        if jd_id in seen_ids:
+                            continue
+                        seen_ids.add(jd_id)
+                    total_bytes += max(0, int(row.get("file_size") or 0))
+                    added += 1
+                if len(batch) < page_size or added == 0:
+                    break
+                offset += page_size
+            else:
+                res = query.execute()
+                for row in res.data or []:
+                    total_bytes += max(0, int(row.get("file_size") or 0))
+                break
+
+        return total_bytes
+
     def list_job_descriptions(
         self,
         page: int = 1,
@@ -598,6 +635,7 @@ class JobDescriptionService:
             )
             rows = res.data or []
             total_count = res.count if isinstance(getattr(res, "count", None), int) else len(rows)
+            total_size_bytes = self._get_total_jd_size_bytes(admin_client)
         except Exception as e:
             logger.error("Error listing job descriptions: %s", str(e))
             raise HTTPException(
@@ -615,6 +653,7 @@ class JobDescriptionService:
                 for r in rows
             ],
             total_count=total_count,
+            total_size_bytes=total_size_bytes,
             page=safe_page,
             page_size=safe_page_size,
             total_pages=total_pages,

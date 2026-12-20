@@ -55,6 +55,19 @@ const cleanFileName = (filename) => {
   return filename.replace(/(?:\.pdf)+$/i, '') + '.pdf';
 };
 
+// Formats storage totals consistently in MB or GB (displaying "0 MB" when empty)
+const formatStorageUsage = (bytes) => {
+  const numericBytes = Number(bytes);
+  if (!Number.isFinite(numericBytes) || numericBytes <= 0) {
+    return '0 MB';
+  }
+  const mb = numericBytes / (1024 * 1024);
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(2)} GB`;
+  }
+  return `${mb.toFixed(2)} MB`;
+};
+
 // Shared date formatter for Qualification File and Job Description repositories
 const formatUploadDate = (isoDate) => {
   if (!isoDate) return 'Unknown';
@@ -175,6 +188,7 @@ export default function AdminDashboard() {
   // Job Descriptions Repository State (GET /api/admin/job-descriptions)
   const [jobDescriptions, setJobDescriptions] = useState([]);
   const [jdTotalCount, setJdTotalCount] = useState(0);
+  const [jdTotalSizeBytes, setJdTotalSizeBytes] = useState(0);
   const [jdPage, setJdPage] = useState(1);
   const [jdTotalPages, setJdTotalPages] = useState(1);
   const jdPageSize = 10;
@@ -252,6 +266,9 @@ export default function AdminDashboard() {
         if (res && res.success) {
           setJobDescriptions(Array.isArray(res.job_descriptions) ? res.job_descriptions : []);
           setJdTotalCount(typeof res.total_count === 'number' ? res.total_count : 0);
+          if (typeof res.total_size_bytes === 'number') {
+            setJdTotalSizeBytes(res.total_size_bytes);
+          }
           setJdPage(typeof res.page === 'number' ? res.page : targetPage);
           setJdTotalPages(typeof res.total_pages === 'number' ? Math.max(1, res.total_pages) : 1);
         }
@@ -1125,42 +1142,42 @@ export default function AdminDashboard() {
         )}
       </AnimatePresence>
 
-      <div className="mx-auto max-w-[1450px] px-4 py-7 sm:px-6 lg:px-8 lg:py-9 space-y-8">
+      <div className="mx-auto max-w-[1450px] px-4 py-6 sm:px-6 lg:px-8 lg:py-9 space-y-8">
         {/* =========================================================
             1. WELCOME BANNER & REPOSITORY STORAGE METRICS
         ========================================================== */}
         <section id="admin-welcome">
           <CardGlare
             theme="dark"
-            innerClassName="bg-[#240614]/95 p-6 sm:p-8 rounded-3xl flex flex-col justify-between gap-6 md:flex-row md:items-end border border-[#850E35]/40 shadow-xl"
+            innerClassName="bg-[#240614]/95 p-6 sm:p-8 rounded-3xl flex flex-col justify-between gap-6 md:flex-row md:items-center border border-[#850E35]/40 shadow-xl"
             className="rounded-3xl border border-[#850E35]/40 shadow-[0_20px_50px_rgba(0,0,0,0.5)]"
           >
-            <div>
-              <h1 className="text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight text-white drop-shadow-sm">
+            <div className="flex-1 min-w-0">
+              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white drop-shadow-sm">
                 Welcome to SylloMetry Administration, {adminName}.
               </h1>
 
-              <p className="mt-2 max-w-2xl text-xs sm:text-sm leading-relaxed text-[#FFBAC7]">
+              <p className="mt-2 text-xs sm:text-sm leading-relaxed text-[#FFBAC7]">
                 Repository for industry curriculum datasets, qualification files, and competency benchmarks linked to national occupational standards.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
-              <div className="px-4 py-2.5 rounded-xl bg-[#18030C] border border-[#850E35]/50 text-right min-w-[110px]">
+            <div className="flex flex-col gap-3 shrink-0">
+              <div className="px-4 py-2.5 rounded-xl bg-[#18030C] border border-[#850E35]/50 text-center min-w-[160px]">
                 <p className="text-[10px] uppercase font-bold tracking-wider text-[#FFA8B8]">
-                  Stored Files
+                  Qualification Files Volume
                 </p>
                 <p className="text-xl text-center font-extrabold text-white">
-                  {totalCount}
+                  {formatStorageUsage(totalSizeBytes)}
                 </p>
               </div>
 
-              <div className="px-4 py-2.5 rounded-xl bg-[#18030C] border border-[#850E35]/50 text-right min-w-[120px]">
+              <div className="px-4 py-2.5 rounded-xl bg-[#18030C] border border-[#850E35]/50 text-right min-w-[160px]">
                 <p className="text-[10px] uppercase font-bold tracking-wider text-[#FFA8B8]">
-                  Storage Used
+                  Job Description Files Volume
                 </p>
-                <p className="text-xl text-center font-extrabold text-[#FFA8B8]">
-                  {(totalSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                <p className="text-xl text-center font-extrabold text-white">
+                  {formatStorageUsage(jdTotalSizeBytes)}
                 </p>
               </div>
             </div>

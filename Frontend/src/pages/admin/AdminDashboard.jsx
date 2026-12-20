@@ -16,6 +16,8 @@ import {
   Search,
   Building2,
   Briefcase,
+  Database,
+  X,
 } from 'lucide-react';
 import { useAdminAuth } from '@/context/AdminAuthContext';
 import AdminNavbar from './AdminNavbar';
@@ -32,6 +34,8 @@ import {
   listJobDescriptions,
   getJobDescriptionDownloadUrl,
   deleteJobDescription,
+  ingestQualificationFile,
+  ingestJobDescription,
 } from '@/lib/adminAuth';
 import ExtractSkillsModal from './ExtractSkillsModal';
 import { cn } from '@/lib/utils';
@@ -88,6 +92,95 @@ const formatUploadDate = (isoDate) => {
 };
 
 const JD_METADATA_MAX_LENGTH = 255;
+const inFlightKbKeys = new Set();
+
+function KbStatusBadge({ statusEntry, storedChunkCount, isRegistered = true }) {
+  if (!isRegistered) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/30 text-[#FFBAC7]/55 text-[10px] font-semibold">
+        Unregistered
+      </span>
+    );
+  }
+
+  if (statusEntry?.state === 'processing') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-200 text-[10px] font-semibold">
+        <Loader2 size={11} className="animate-spin" />
+        <span>Processing...</span>
+      </span>
+    );
+  }
+
+  if (statusEntry?.state === 'failed') {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-950/70 border border-rose-500/45 text-rose-200 text-[10px] font-semibold"
+        title={statusEntry.errorMessage || 'Chunk generation or storage failed.'}
+      >
+        <AlertCircle size={11} />
+        <span>Failed</span>
+      </span>
+    );
+  }
+
+  const effectiveCount =
+    typeof statusEntry?.chunkCount === 'number'
+      ? statusEntry.chunkCount
+      : typeof storedChunkCount === 'number'
+        ? storedChunkCount
+        : null;
+
+  if (typeof effectiveCount === 'number' && effectiveCount > 0) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-950/70 border border-emerald-500/45 text-emerald-200 text-[10px] font-semibold whitespace-nowrap">
+        <CheckCircle2 size={11} />
+        <span>
+          Stored in KB · {effectiveCount} {effectiveCount === 1 ? 'chunk' : 'chunks'}
+        </span>
+      </span>
+    );
+  }
+
+  if (effectiveCount === 0) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/35 text-[#FFBAC7]/75 text-[10px] font-semibold whitespace-nowrap">
+        Not processed
+      </span>
+    );
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/30 text-[#FFBAC7]/55 text-[10px] font-semibold whitespace-nowrap">
+      Status unavailable
+    </span>
+  );
+}
+
+function GenerateChunksButton({ onClick, isProcessing, isFailed, disabled, title }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#3A1024] hover:bg-[#521533] border border-[#C73659]/50 text-[#FFF5E4] text-xs font-bold tracking-wide shadow-sm transition-all active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+      title={title}
+    >
+      {isProcessing ? (
+        <Loader2 size={13} className="animate-spin text-[#FFA8B8]" />
+      ) : (
+        <Database size={13} className="text-[#FFA8B8]" />
+      )}
+      <span>
+        {isProcessing
+          ? 'Processing...'
+          : isFailed
+            ? 'Retry Chunks'
+            : 'Generate & Store Chunks'}
+      </span>
+    </button>
+  );
+}
 
 // Parses `Company Name--Job Title.pdf` for Job Description filename preview & validation
 const parseJobDescriptionFilename = (rawFilename) => {
@@ -210,6 +303,11 @@ export default function AdminDashboard() {
 
   // Extract Skills Modal State (Job Descriptions)
   const [jdToExtractSkills, setJdToExtractSkills] = useState(null);
+
+  // Knowledge Base Ingestion State (QF + JD, Admin-only)
+  const [qfKbStatusMap, setQfKbStatusMap] = useState({});
+  const [jdKbStatusMap, setJdKbStatusMap] = useState({});
+  const [kbNotification, setKbNotification] = useState(null);
 
   const fileInputRef = useRef(null);
   const progressIntervalRef = useRef(null);
@@ -349,6 +447,16 @@ export default function AdminDashboard() {
     }, 3500);
     return () => clearTimeout(timer);
   }, [uploadSuccessDoc]);
+
+  // Auto-dismiss Knowledge Base ingestion notification
+  useEffect(() => {
+    if (!kbNotification) return;
+    const delayMs = kbNotification.variant === 'error' ? 7500 : 5500;
+    const timer = setTimeout(() => {
+      setKbNotification(null);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [kbNotification]);
 
   // Map of registered storage paths -> document record for O(1) row lookup (QF only)
   const registeredDocMap = useMemo(
@@ -1019,6 +1127,119 @@ export default function AdminDashboard() {
     fetchJobDescriptions(1, '');
   };
 
+  // ---------------------------------------------------------------------------
+  // Admin Knowledge Base Chunking & Storage Handlers (QF & JD)
+  // ---------------------------------------------------------------------------
+  const runKbIngestion = useCallback(
+    async ({ key, docId, docName, ingestFn, refreshFn, setStatusMap }) => {
+      if (!docId || inFlightKbKeys.has(key)) return;
+      inFlightKbKeys.add(key);
+      setErrorMessage(null);
+      setStatusMap((prev) => ({
+        ...prev,
+        [docId]: { ...(prev[docId] || {}), state: 'processing', errorMessage: null },
+      }));
+
+      try {
+        const res = await ingestFn(docId, false);
+        const resStatus = res?.status || 'completed';
+        const chunksGenerated =
+          typeof res?.chunks_generated === 'number' ? res.chunks_generated : 0;
+        const chunksInserted =
+          typeof res?.chunks_inserted === 'number' ? res.chunks_inserted : 0;
+        const embeddingSkipped = Boolean(res?.embedding_skipped);
+        const dbReplacementSkipped = Boolean(res?.db_replacement_skipped);
+
+        setStatusMap((prev) => {
+          const prevCount = prev[docId]?.chunkCount;
+          const nextCount =
+            resStatus === 'completed'
+              ? chunksInserted
+              : resStatus === 'skipped_unchanged'
+                ? chunksGenerated > 0
+                  ? chunksGenerated
+                  : prevCount
+                : prevCount;
+          return {
+            ...prev,
+            [docId]: {
+              state: 'stored',
+              chunkCount: nextCount,
+              lastStatus: resStatus,
+              errorMessage: null,
+            },
+          };
+        });
+
+        setKbNotification({
+          variant: resStatus === 'skipped_unchanged' ? 'unchanged' : 'completed',
+          documentName: docName,
+          headline:
+            resStatus === 'skipped_unchanged'
+              ? 'Knowledge-base chunks are already up to date.'
+              : 'Chunks successfully generated and stored.',
+          status: resStatus,
+          chunksGenerated,
+          chunksInserted,
+          embeddingSkipped,
+          dbReplacementSkipped,
+        });
+
+        await refreshFn();
+      } catch (err) {
+        console.error(`Knowledge-base ingestion error (${key}):`, err);
+        const safeMsg =
+          err?.message || 'Chunk generation or storage failed. Please try again.';
+        setStatusMap((prev) => ({
+          ...prev,
+          [docId]: { ...(prev[docId] || {}), state: 'failed', errorMessage: safeMsg },
+        }));
+        setKbNotification({
+          variant: 'error',
+          documentName: docName,
+          headline: 'Chunk generation or storage failed.',
+          errorMessage: safeMsg,
+        });
+        if (err?.status === 401 || err?.status === 403) {
+          setErrorMessage(safeMsg);
+        }
+      } finally {
+        inFlightKbKeys.delete(key);
+      }
+    },
+    []
+  );
+
+  const handleIngestQf = useCallback(
+    (registeredDoc, displayName) => {
+      if (!registeredDoc?.document_id) return;
+      runKbIngestion({
+        key: `qf:${registeredDoc.document_id}`,
+        docId: registeredDoc.document_id,
+        docName: cleanFileName(displayName || registeredDoc.document_name),
+        ingestFn: ingestQualificationFile,
+        refreshFn: fetchRegisteredDocs,
+        setStatusMap: setQfKbStatusMap,
+      });
+    },
+    [fetchRegisteredDocs, runKbIngestion]
+  );
+
+  const handleIngestJd = useCallback(
+    (jd) => {
+      if (!jd?.job_description_id) return;
+      runKbIngestion({
+        key: `jd:${jd.job_description_id}`,
+        docId: jd.job_description_id,
+        docName: `${jd.job_title} (${jd.employer_name})`,
+        ingestFn: ingestJobDescription,
+        refreshFn: () => fetchJobDescriptions(jdPage, jdAppliedSearch),
+        setStatusMap: setJdKbStatusMap,
+      });
+    },
+    [fetchJobDescriptions, jdAppliedSearch, jdPage, runKbIngestion]
+  );
+
   const adminName =
     admin?.full_name?.split(' ')[0] ||
     admin?.email?.split('@')[0] ||
@@ -1137,6 +1358,76 @@ export default function AdminDashboard() {
                 <strong>{uploadSuccessDoc.document_name}</strong>{' '}
                 {uploadSuccessDoc.actionText || 'uploaded successfully!'}
               </span>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Top Floating Knowledge-Base Ingestion Notification */}
+      <AnimatePresence>
+        {kbNotification && (
+          <div
+            className={cn(
+              'fixed inset-x-0 flex justify-center z-[105] pointer-events-none px-4',
+              uploadSuccessDoc ? 'top-38' : 'top-24'
+            )}
+          >
+            <motion.div
+              role={kbNotification.variant === 'error' ? 'alert' : 'status'}
+              initial={{ opacity: 0, y: -20, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -20, scale: 0.95 }}
+              transition={{ duration: 0.3, ease: 'easeOut' }}
+              className={cn(
+                'flex items-start gap-3 px-5 py-3 rounded-2xl border shadow-2xl backdrop-blur-md text-xs pointer-events-auto max-w-xl w-full sm:w-auto',
+                kbNotification.variant === 'completed' &&
+                  'bg-emerald-950/95 border-emerald-500/60 text-emerald-100',
+                kbNotification.variant === 'unchanged' &&
+                  'bg-amber-950/95 border-amber-500/60 text-amber-100',
+                kbNotification.variant === 'error' &&
+                  'bg-rose-950/95 border-rose-500/60 text-rose-100'
+              )}
+            >
+              {kbNotification.variant === 'completed' ? (
+                <CheckCircle2 size={17} className="text-emerald-400 shrink-0 mt-0.5" />
+              ) : kbNotification.variant === 'unchanged' ? (
+                <Database size={17} className="text-amber-300 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle size={17} className="text-rose-400 shrink-0 mt-0.5" />
+              )}
+
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="font-bold tracking-wide text-xs sm:text-sm">
+                  {kbNotification.headline}
+                </p>
+                <p className="text-[11px] opacity-90 truncate" title={kbNotification.documentName}>
+                  {kbNotification.documentName}
+                </p>
+                {kbNotification.variant === 'error' ? (
+                  <p className="text-[11px] text-rose-200/95">{kbNotification.errorMessage}</p>
+                ) : (
+                  <p className="text-[11px] font-mono opacity-90 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                    <span>status: {kbNotification.status}</span>
+                    <span>generated: {kbNotification.chunksGenerated}</span>
+                    <span>inserted: {kbNotification.chunksInserted}</span>
+                    <span>
+                      embedding: {kbNotification.embeddingSkipped ? 'skipped' : 'generated'}
+                    </span>
+                    <span>
+                      db replace: {kbNotification.dbReplacementSkipped ? 'skipped' : 'applied'}
+                    </span>
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setKbNotification(null)}
+                className="p-1 rounded-lg hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+                aria-label="Dismiss knowledge base notification"
+              >
+                <X size={14} />
+              </button>
             </motion.div>
           </div>
         )}
@@ -1909,6 +2200,7 @@ export default function AdminDashboard() {
                           <th className="pb-3 font-bold pl-2">Document Name</th>
                           <th className="pb-3 font-bold">Size</th>
                           <th className="pb-3 font-bold">Uploaded Date</th>
+                          <th className="pb-3 font-bold">Knowledge Base</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
                         </tr>
                       </thead>
@@ -1917,6 +2209,10 @@ export default function AdminDashboard() {
                           const isDownloadingThis = downloadingPath === file.storage_path;
                           const registeredDoc = registeredDocMap.get(file.storage_path);
                           const formattedDate = formatUploadDate(file.upload_date);
+                          const qfKbStatus = registeredDoc
+                            ? qfKbStatusMap[registeredDoc.document_id]
+                            : null;
+                          const isIngestingThis = qfKbStatus?.state === 'processing';
 
                           return (
                             <tr
@@ -1946,9 +2242,29 @@ export default function AdminDashboard() {
                                 {formattedDate}
                               </td>
 
-                              {/* Actions: Extract Skills & Download */}
+                              {/* Knowledge Base Status */}
+                              <td className="py-3.5 whitespace-nowrap">
+                                <KbStatusBadge
+                                  statusEntry={qfKbStatus}
+                                  storedChunkCount={registeredDoc?.knowledge_base_chunk_count}
+                                  isRegistered={Boolean(registeredDoc)}
+                                />
+                              </td>
+
+                              {/* Actions: Generate & Store Chunks, Extract Skills & Download */}
                               <td className="py-3.5 text-right pr-2 whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2 justify-end">
+                                  {/* Generate & Store Chunks Button */}
+                                  {registeredDoc && (
+                                    <GenerateChunksButton
+                                      onClick={() => handleIngestQf(registeredDoc, file.display_name)}
+                                      isProcessing={isIngestingThis}
+                                      isFailed={qfKbStatus?.state === 'failed'}
+                                      disabled={isIngestingThis}
+                                      title={`Generate & Store Chunks for ${cleanFileName(file.display_name)}`}
+                                    />
+                                  )}
+
                                   {/* Extract Skills Button */}
                                   {registeredDoc && (
                                     <button
@@ -2091,6 +2407,7 @@ export default function AdminDashboard() {
                           <th className="pb-3 font-bold">Employer</th>
                           <th className="pb-3 font-bold">Size</th>
                           <th className="pb-3 font-bold">Uploaded Date</th>
+                          <th className="pb-3 font-bold">Knowledge Base</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
                         </tr>
                       </thead>
@@ -2099,6 +2416,8 @@ export default function AdminDashboard() {
                           const isDownloadingThis = downloadingJdId === jd.job_description_id;
                           const isDeletingThis = deletingJdId === jd.job_description_id;
                           const isConfirmingDelete = confirmDeleteJdId === jd.job_description_id;
+                          const jdKbStatus = jdKbStatusMap[jd.job_description_id];
+                          const isIngestingThis = jdKbStatus?.state === 'processing';
 
                           return (
                             <tr
@@ -2134,8 +2453,25 @@ export default function AdminDashboard() {
                                 {formatUploadDate(jd.upload_date)}
                               </td>
 
+                              <td className="py-3.5 whitespace-nowrap">
+                                <KbStatusBadge
+                                  statusEntry={jdKbStatus}
+                                  storedChunkCount={jd.knowledge_base_chunk_count}
+                                  isRegistered
+                                />
+                              </td>
+
                               <td className="py-3.5 text-right pr-2 whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2 justify-end">
+                                  {/* Generate & Store Chunks Button */}
+                                  <GenerateChunksButton
+                                    onClick={() => handleIngestJd(jd)}
+                                    isProcessing={isIngestingThis}
+                                    isFailed={jdKbStatus?.state === 'failed'}
+                                    disabled={isDeletingThis || isIngestingThis}
+                                    title={`Generate & Store Chunks for ${jd.job_title}`}
+                                  />
+
                                   {/* Extract Skills Button */}
                                   <button
                                     type="button"
@@ -2185,13 +2521,13 @@ export default function AdminDashboard() {
                                       </button>
                                     </div>
                                   ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmDeleteJdId(jd.job_description_id)}
-                                      disabled={isDeletingThis || deletingJdId !== null}
-                                      className="p-1.5 rounded-lg text-[#FFBAC7]/70 hover:text-rose-300 hover:bg-rose-950/50 border border-[#850E35]/40 transition-colors cursor-pointer disabled:opacity-50"
-                                      title={`Delete ${jd.job_title}`}
-                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteJdId(jd.job_description_id)}
+                                        disabled={isDeletingThis || deletingJdId !== null || isIngestingThis}
+                                        className="p-1.5 rounded-lg text-[#FFBAC7]/70 hover:text-rose-300 hover:bg-rose-950/50 border border-[#850E35]/40 transition-colors cursor-pointer disabled:opacity-50"
+                                        title={`Delete ${jd.job_title}`}
+                                      >
                                       <Trash2 size={14} />
                                     </button>
                                   )}

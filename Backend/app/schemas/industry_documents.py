@@ -53,6 +53,11 @@ class IndustryDocumentItem(BaseModel):
     published_date: Optional[str] = None
     storage_path: str
     occupations: List[LinkedOccupationItem] = Field(default_factory=list)
+    knowledge_base_chunk_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Number of chunks currently stored in public.knowledge_base for this document",
+    )
 
 
 class AddOccupationRequest(BaseModel):

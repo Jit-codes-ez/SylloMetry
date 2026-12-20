@@ -1,5 +1,6 @@
 import logging
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException, status
 
@@ -213,6 +214,33 @@ class IndustryDocumentService:
             )
             occupations_by_doc.setdefault(d_id, []).append(item)
 
+        # 2b. Fetch stored knowledge_base chunk counts per industry_document_id (no vectors)
+        kb_counts_by_doc: Optional[Dict[int, int]] = None
+        try:
+            counts: Counter[int] = Counter()
+            offset = 0
+            page_limit = 1000
+            while True:
+                kb_res = (
+                    client.table("knowledge_base")
+                    .select("industry_document_id")
+                    .eq("source_type", "industry")
+                    .not_.is_("industry_document_id", "null")
+                    .range(offset, offset + page_limit - 1)
+                    .execute()
+                )
+                batch = kb_res.data or []
+                for row in batch:
+                    doc_id = row.get("industry_document_id")
+                    if doc_id is not None:
+                        counts[int(doc_id)] += 1
+                if len(batch) < page_limit:
+                    break
+                offset += len(batch)
+            kb_counts_by_doc = dict(counts)
+        except Exception as e:
+            logger.warning("Error fetching knowledge_base counts for QFs: %s", str(e))
+
         results: List[IndustryDocumentItem] = []
         for doc in docs:
             d_id = doc["document_id"]
@@ -229,6 +257,11 @@ class IndustryDocumentService:
                     published_date=doc.get("published_date"),
                     storage_path=doc["storage_path"],
                     occupations=occupations_by_doc.get(d_id, []),
+                    knowledge_base_chunk_count=(
+                        kb_counts_by_doc.get(d_id, 0)
+                        if kb_counts_by_doc is not None
+                        else None
+                    ),
                 )
             )
 

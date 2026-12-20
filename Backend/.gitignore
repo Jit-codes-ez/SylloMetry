@@ -57,4 +57,7 @@ data/
 *.sqlite
 *.sqlite3
 
+# Local ONNX model weights (tokenizer artifacts remain tracked)
+models/**/*.onnx
+
 

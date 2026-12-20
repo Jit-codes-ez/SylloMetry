@@ -18,6 +18,11 @@ class JobDescriptionItem(BaseModel):
         default=None,
         description="ISO timestamp when the PDF was uploaded (from Storage object metadata)",
     )
+    knowledge_base_chunk_count: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Number of chunks currently stored in public.knowledge_base for this job description",
+    )
 
 
 class JobDescriptionUploadResponse(BaseModel):

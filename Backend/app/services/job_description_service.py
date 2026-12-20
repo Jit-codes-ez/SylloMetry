@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -265,7 +266,11 @@ class JobDescriptionService:
         )
 
     @staticmethod
-    def _to_item(row: Dict[str, Any], upload_date: Optional[str] = None) -> JobDescriptionItem:
+    def _to_item(
+        row: Dict[str, Any],
+        upload_date: Optional[str] = None,
+        knowledge_base_chunk_count: Optional[int] = None,
+    ) -> JobDescriptionItem:
         return JobDescriptionItem(
             job_description_id=int(row["job_description_id"]),
             employer_name=str(row["employer_name"]),
@@ -275,6 +280,7 @@ class JobDescriptionService:
             file_size=int(row["file_size"]),
             content_hash=str(row["content_hash"]),
             upload_date=upload_date if upload_date is not None else row.get("upload_date"),
+            knowledge_base_chunk_count=knowledge_base_chunk_count,
         )
 
     def _get_storage_upload_dates_map(self, admin_client) -> Dict[str, str]:
@@ -646,10 +652,47 @@ class JobDescriptionService:
         total_pages = max(1, math.ceil(total_count / safe_page_size)) if total_count > 0 else 1
         upload_dates_map = self._get_storage_upload_dates_map(admin_client) if rows else {}
 
+        # Fetch stored knowledge_base chunk counts for this page's JDs (no vectors)
+        kb_counts_by_jd: Optional[Dict[int, int]] = {} if not rows else None
+        if rows:
+            try:
+                jd_ids = [int(r["job_description_id"]) for r in rows]
+                counts: Counter[int] = Counter()
+                offset = 0
+                page_limit = 1000
+                while True:
+                    kb_res = (
+                        admin_client.table("knowledge_base")
+                        .select("job_description_id")
+                        .eq("source_type", "job_description")
+                        .in_("job_description_id", jd_ids)
+                        .range(offset, offset + page_limit - 1)
+                        .execute()
+                    )
+                    batch = kb_res.data or []
+                    for row in batch:
+                        j_id = row.get("job_description_id")
+                        if j_id is not None:
+                            counts[int(j_id)] += 1
+                    if len(batch) < page_limit:
+                        break
+                    offset += len(batch)
+                kb_counts_by_jd = dict(counts)
+            except Exception as e:
+                logger.warning("Error fetching knowledge_base counts for JDs: %s", str(e))
+
         return JobDescriptionListResponse(
             success=True,
             job_descriptions=[
-                self._to_item(r, upload_date=upload_dates_map.get(r.get("storage_path", "")))
+                self._to_item(
+                    r,
+                    upload_date=upload_dates_map.get(r.get("storage_path", "")),
+                    knowledge_base_chunk_count=(
+                        kb_counts_by_jd.get(int(r["job_description_id"]), 0)
+                        if kb_counts_by_jd is not None
+                        else None
+                    ),
+                )
                 for r in rows
             ],
             total_count=total_count,

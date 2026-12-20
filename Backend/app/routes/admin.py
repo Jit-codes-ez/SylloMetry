@@ -2,6 +2,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.security import get_current_admin
 from app.core.supabase import get_supabase_admin_client
@@ -70,10 +71,12 @@ from app.schemas.job_descriptions import (
     SaveJobDescriptionSkillsRequest,
     SaveJobDescriptionSkillsResponse,
 )
+from app.schemas.knowledge_ingestion import IngestionResult
 from app.services.admin_service import AdminService
 from app.services.industry_storage_service import IndustryStorageService
 from app.services.industry_document_service import IndustryDocumentService
 from app.services.job_description_service import JobDescriptionService
+from app.services.knowledge_ingestion_service import KnowledgeIngestionService
 from app.core.llm_models import (
     get_extraction_method_for_model,
     get_supported_models,
@@ -138,6 +141,11 @@ def get_industry_approval_service() -> IndustryApprovalService:
 def get_job_description_service() -> JobDescriptionService:
     """Dependency provider for JobDescriptionService."""
     return JobDescriptionService()
+
+
+def get_knowledge_ingestion_service() -> KnowledgeIngestionService:
+    """Dependency provider for KnowledgeIngestionService."""
+    return KnowledgeIngestionService()
 
 
 # ==============================================================================
@@ -1408,6 +1416,54 @@ async def save_job_description_skills(
         job_description_id=job_description_id,
         payload=payload,
         current_admin=current_admin,
+    )
+
+
+# ==============================================================================
+# Endpoint 42: Ingest Qualification File into Vector Knowledge Base (D3.4C)
+# POST /api/admin/industry-documents/{document_id}/ingest
+# ==============================================================================
+@router.post(
+    "/industry-documents/{document_id}/ingest",
+    response_model=IngestionResult,
+    status_code=status.HTTP_200_OK,
+    summary="Ingest Qualification File Chunks into Knowledge Base",
+    description="Extracts, chunks, embeds, and transactionally stores Qualification File chunks into public.knowledge_base.",
+)
+async def ingest_qualification_file_endpoint(
+    document_id: int,
+    force: bool = Query(False, description="Force re-embedding and replacement even when chunk hashes match"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    ingestion_service: KnowledgeIngestionService = Depends(get_knowledge_ingestion_service),
+) -> IngestionResult:
+    return await run_in_threadpool(
+        ingestion_service.ingest_qualification_file,
+        document_id,
+        force=force,
+    )
+
+
+# ==============================================================================
+# Endpoint 43: Ingest Job Description into Vector Knowledge Base (D3.4C)
+# POST /api/admin/job-descriptions/{job_description_id}/ingest
+# ==============================================================================
+@router.post(
+    "/job-descriptions/{job_description_id}/ingest",
+    response_model=IngestionResult,
+    status_code=status.HTTP_200_OK,
+    summary="Ingest Job Description Chunks into Knowledge Base",
+    description="Extracts, chunks, embeds, and transactionally stores Job Description chunks into public.knowledge_base.",
+)
+async def ingest_job_description_endpoint(
+    job_description_id: int,
+    force: bool = Query(False, description="Force re-embedding and replacement even when chunk hashes match"),
+    current_admin: SafeAdmin = Depends(get_current_admin),
+    ingestion_service: KnowledgeIngestionService = Depends(get_knowledge_ingestion_service),
+) -> IngestionResult:
+    return await run_in_threadpool(
+        ingestion_service.ingest_job_description,
+        job_description_id,
+        force=force,
     )
 
 

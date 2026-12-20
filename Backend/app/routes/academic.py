@@ -1,6 +1,7 @@
 import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.security import get_current_user
 from app.schemas.academic_documents import (
@@ -9,8 +10,10 @@ from app.schemas.academic_documents import (
     AcademicDocumentResponse,
     AcademicDocumentUploadResponse,
 )
+from app.schemas.knowledge_ingestion import IngestionResult
 from app.schemas.signup import SafeUser
 from app.services.academic_document_service import AcademicDocumentService
+from app.services.knowledge_ingestion_service import KnowledgeIngestionService
 
 logger = logging.getLogger("app.routes.academic")
 
@@ -20,6 +23,11 @@ router = APIRouter(prefix="/api/academic", tags=["Academic Documents"])
 def get_academic_document_service() -> AcademicDocumentService:
     """Dependency provider for AcademicDocumentService."""
     return AcademicDocumentService()
+
+
+def get_knowledge_ingestion_service() -> KnowledgeIngestionService:
+    """Dependency provider for KnowledgeIngestionService."""
+    return KnowledgeIngestionService()
 
 
 @router.post(
@@ -93,4 +101,25 @@ async def delete_academic_document(
     return service.delete_academic_document(
         document_id=document_id,
         user_id=current_user.id,
+    )
+
+
+@router.post(
+    "/documents/{document_id}/ingest",
+    response_model=IngestionResult,
+    status_code=status.HTTP_200_OK,
+    summary="Ingest Academic Syllabus Chunks",
+    description="Extracts, chunks, embeds, and transactionally stores the authenticated user's syllabus chunks into public.academic_chunks.",
+)
+async def ingest_academic_document_endpoint(
+    document_id: int,
+    force: bool = Query(False, description="Force re-embedding and replacement even when chunk hashes match"),
+    current_user: SafeUser = Depends(get_current_user),
+    ingestion_service: KnowledgeIngestionService = Depends(get_knowledge_ingestion_service),
+) -> IngestionResult:
+    return await run_in_threadpool(
+        ingestion_service.ingest_academic_document,
+        document_id,
+        current_user.id,
+        force=force,
     )

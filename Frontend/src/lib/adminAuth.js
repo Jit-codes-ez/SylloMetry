@@ -1177,3 +1177,76 @@ export async function saveJobDescriptionSkills(jdId, skillsOrPayload, jobId = nu
   return data;
 }
 
+function buildSafeIngestionError(status, data, fallbackMessage) {
+  if (status === 401 || status === 403) {
+    const authErr = new Error('Your administrator session has expired or is unauthorized. Please sign in again.');
+    authErr.status = status;
+    return authErr;
+  }
+
+  let rawMsg = '';
+  if (typeof data?.detail === 'string') {
+    rawMsg = data.detail.trim();
+  } else if (typeof data?.message === 'string') {
+    rawMsg = data.message.trim();
+  }
+
+  // Never expose raw SQL errors, tracebacks, or multi-line backend internals to the UI
+  const looksTechnical =
+    !rawMsg ||
+    rawMsg.includes('\n') ||
+    /traceback|sqlstate|pg_|postgres|exception|stack|select |insert |delete /i.test(rawMsg);
+
+  const err = new Error(looksTechnical ? fallbackMessage : rawMsg);
+  err.status = status;
+  return err;
+}
+
+async function runAdminIngestionRequest(url, fallbackMessage) {
+  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = {};
+  if (accessToken) {
+    headers['Authorization'] = `Bearer ${accessToken}`;
+  }
+
+  let response;
+  try {
+    response = await fetch(url, { method: 'POST', headers });
+  } catch {
+    const netErr = new Error('Network error while connecting to the server. Please check your connection and try again.');
+    netErr.status = 0;
+    throw netErr;
+  }
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw buildSafeIngestionError(response.status, data, fallbackMessage);
+  }
+
+  return data;
+}
+
+/**
+ * 28. Generate chunks, ONNX embeddings, and store a Qualification File in public.knowledge_base.
+ * POST /api/admin/industry-documents/{document_id}/ingest?force=false
+ */
+export async function ingestQualificationFile(documentId, force = false) {
+  const query = new URLSearchParams({ force: String(Boolean(force)) });
+  return runAdminIngestionRequest(
+    `${API_BASE}/api/admin/industry-documents/${encodeURIComponent(documentId)}/ingest?${query.toString()}`,
+    'Chunk generation or storage failed for this qualification file. Please try again.'
+  );
+}
+
+/**
+ * 29. Generate chunks, ONNX embeddings, and store a Job Description in public.knowledge_base.
+ * POST /api/admin/job-descriptions/{job_description_id}/ingest?force=false
+ */
+export async function ingestJobDescription(jobDescriptionId, force = false) {
+  const query = new URLSearchParams({ force: String(Boolean(force)) });
+  return runAdminIngestionRequest(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}/ingest?${query.toString()}`,
+    'Chunk generation or storage failed for this job description. Please try again.'
+  );
+}
+

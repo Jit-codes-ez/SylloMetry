@@ -18,6 +18,8 @@ import {
   Briefcase,
   Database,
   X,
+  Blocks,
+  ScanText,
 } from 'lucide-react';
 import { useAdminAuth } from '@/context/AdminAuthContext';
 import AdminNavbar from './AdminNavbar';
@@ -94,69 +96,6 @@ const formatUploadDate = (isoDate) => {
 const JD_METADATA_MAX_LENGTH = 255;
 const inFlightKbKeys = new Set();
 
-function KbStatusBadge({ statusEntry, storedChunkCount, isRegistered = true }) {
-  if (!isRegistered) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/30 text-[#FFBAC7]/55 text-[10px] font-semibold">
-        Unregistered
-      </span>
-    );
-  }
-
-  if (statusEntry?.state === 'processing') {
-    return (
-      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-500/40 text-amber-200 text-[10px] font-semibold">
-        <Loader2 size={11} className="animate-spin" />
-        <span>Processing...</span>
-      </span>
-    );
-  }
-
-  if (statusEntry?.state === 'failed') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-950/70 border border-rose-500/45 text-rose-200 text-[10px] font-semibold"
-        title={statusEntry.errorMessage || 'Chunk generation or storage failed.'}
-      >
-        <AlertCircle size={11} />
-        <span>Failed</span>
-      </span>
-    );
-  }
-
-  const effectiveCount =
-    typeof statusEntry?.chunkCount === 'number'
-      ? statusEntry.chunkCount
-      : typeof storedChunkCount === 'number'
-        ? storedChunkCount
-        : null;
-
-  if (typeof effectiveCount === 'number' && effectiveCount > 0) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-950/70 border border-emerald-500/45 text-emerald-200 text-[10px] font-semibold whitespace-nowrap">
-        <CheckCircle2 size={11} />
-        <span>
-          Stored in KB · {effectiveCount} {effectiveCount === 1 ? 'chunk' : 'chunks'}
-        </span>
-      </span>
-    );
-  }
-
-  if (effectiveCount === 0) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/35 text-[#FFBAC7]/75 text-[10px] font-semibold whitespace-nowrap">
-        Not processed
-      </span>
-    );
-  }
-
-  return (
-    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#18030C] border border-[#850E35]/30 text-[#FFBAC7]/55 text-[10px] font-semibold whitespace-nowrap">
-      Status unavailable
-    </span>
-  );
-}
-
 function GenerateChunksButton({ onClick, isProcessing, isFailed, disabled, title }) {
   return (
     <button
@@ -169,16 +108,51 @@ function GenerateChunksButton({ onClick, isProcessing, isFailed, disabled, title
       {isProcessing ? (
         <Loader2 size={13} className="animate-spin text-[#FFA8B8]" />
       ) : (
-        <Database size={13} className="text-[#FFA8B8]" />
+        <Blocks size={13} className="text-[#FFA8B8]" />
       )}
       <span>
         {isProcessing
           ? 'Processing...'
           : isFailed
             ? 'Retry Chunks'
-            : 'Generate & Store Chunks'}
+            : 'Chunk & Store'}
       </span>
     </button>
+  );
+}
+
+function KbActionControl({ statusEntry, storedChunkCount, onClick, disabled, title }) {
+  const isProcessing = statusEntry?.state === 'processing';
+  const isFailed = statusEntry?.state === 'failed';
+  const effectiveCount =
+    typeof statusEntry?.chunkCount === 'number'
+      ? statusEntry.chunkCount
+      : typeof storedChunkCount === 'number'
+        ? storedChunkCount
+        : null;
+
+  if (!isProcessing && !isFailed && typeof effectiveCount === 'number' && effectiveCount > 0) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-950/70 border border-emerald-500/45 text-emerald-200 text-[10px] font-semibold whitespace-nowrap"
+        title={`Stored in Knowledge Base (${effectiveCount} ${effectiveCount === 1 ? 'chunk' : 'chunks'})`}
+      >
+        <CheckCircle2 size={11} />
+        <span>
+          Stored {effectiveCount} {effectiveCount === 1 ? 'chunk' : 'chunks'}
+        </span>
+      </span>
+    );
+  }
+
+  return (
+    <GenerateChunksButton
+      onClick={onClick}
+      isProcessing={isProcessing}
+      isFailed={isFailed}
+      disabled={disabled}
+      title={isFailed && statusEntry?.errorMessage ? statusEntry.errorMessage : title}
+    />
   );
 }
 
@@ -344,6 +318,15 @@ export default function AdminDashboard() {
         ? docs.filter((d) => !d.document_type || d.document_type === 'qualification_file')
         : [];
       setRegisteredDocs(qfDocs);
+      setQfKbStatusMap((prev) => {
+        const next = { ...prev };
+        for (const doc of qfDocs) {
+          if (typeof doc.knowledge_base_chunk_count === 'number' && next[doc.document_id]?.state === 'stored') {
+            delete next[doc.document_id];
+          }
+        }
+        return next;
+      });
     } catch (err) {
       console.error('Failed to load registered documents:', err);
     }
@@ -362,7 +345,20 @@ export default function AdminDashboard() {
           search: searchTerm,
         });
         if (res && res.success) {
-          setJobDescriptions(Array.isArray(res.job_descriptions) ? res.job_descriptions : []);
+          const jdRows = Array.isArray(res.job_descriptions) ? res.job_descriptions : [];
+          setJobDescriptions(jdRows);
+          setJdKbStatusMap((prev) => {
+            const next = { ...prev };
+            for (const row of jdRows) {
+              if (
+                typeof row.knowledge_base_chunk_count === 'number' &&
+                next[row.job_description_id]?.state === 'stored'
+              ) {
+                delete next[row.job_description_id];
+              }
+            }
+            return next;
+          });
           setJdTotalCount(typeof res.total_count === 'number' ? res.total_count : 0);
           if (typeof res.total_size_bytes === 'number') {
             setJdTotalSizeBytes(res.total_size_bytes);
@@ -2152,11 +2148,14 @@ export default function AdminDashboard() {
                   {/* Refresh Button */}
                   <Button2
                     type="button"
-                    onClick={() =>
-                      activeRepo === 'job_description'
-                        ? fetchJobDescriptions(jdPage, jdAppliedSearch)
-                        : fetchFiles()
-                    }
+                    onClick={() => {
+                      if (activeRepo === 'job_description') {
+                        fetchJobDescriptions(jdPage, jdAppliedSearch);
+                      } else {
+                        fetchFiles();
+                        fetchRegisteredDocs();
+                      }
+                    }}
                     disabled={activeRepo === 'job_description' ? isLoadingJds : isLoadingFiles}
                     className="p-2 rounded-xl bg-[#18030C] border border-[#850E35]/40 text-[#FFA8B8] hover:text-white hover:bg-[#290516] transition-colors cursor-pointer disabled:opacity-50"
                     title={
@@ -2200,7 +2199,6 @@ export default function AdminDashboard() {
                           <th className="pb-3 font-bold pl-2">Document Name</th>
                           <th className="pb-3 font-bold">Size</th>
                           <th className="pb-3 font-bold">Uploaded Date</th>
-                          <th className="pb-3 font-bold">Knowledge Base</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
                         </tr>
                       </thead>
@@ -2242,24 +2240,15 @@ export default function AdminDashboard() {
                                 {formattedDate}
                               </td>
 
-                              {/* Knowledge Base Status */}
-                              <td className="py-3.5 whitespace-nowrap">
-                                <KbStatusBadge
-                                  statusEntry={qfKbStatus}
-                                  storedChunkCount={registeredDoc?.knowledge_base_chunk_count}
-                                  isRegistered={Boolean(registeredDoc)}
-                                />
-                              </td>
-
-                              {/* Actions: Generate & Store Chunks, Extract Skills & Download */}
+                              {/* Actions: KB Status / Generate & Store Chunks, Extract Skills & Download */}
                               <td className="py-3.5 text-right pr-2 whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2 justify-end">
-                                  {/* Generate & Store Chunks Button */}
+                                  {/* KB Status Badge or Generate & Store Chunks Button */}
                                   {registeredDoc && (
-                                    <GenerateChunksButton
+                                    <KbActionControl
+                                      statusEntry={qfKbStatus}
+                                      storedChunkCount={registeredDoc.knowledge_base_chunk_count}
                                       onClick={() => handleIngestQf(registeredDoc, file.display_name)}
-                                      isProcessing={isIngestingThis}
-                                      isFailed={qfKbStatus?.state === 'failed'}
                                       disabled={isIngestingThis}
                                       title={`Generate & Store Chunks for ${cleanFileName(file.display_name)}`}
                                     />
@@ -2272,7 +2261,7 @@ export default function AdminDashboard() {
                                       onClick={() => setDocToExtractSkills(registeredDoc)}
                                       className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-[#F5C563] via-[#E8B145] to-[#D99B26] hover:brightness-105 border border-[#FCE19C]/60 text-[#2B0712] text-xs font-extrabold tracking-wide shadow-md shadow-black/40 transition-all active:scale-95 cursor-pointer"
                                       >
-                                      <Sparkles size={14} className="text-[#590922] fill-[#590922]/20" />
+                                      <ScanText size={14} className="text-[#590922] fill-[#590922]/20" />
                                       <span>Extract Skills</span>
                                     </button>
                                   )}
@@ -2407,7 +2396,6 @@ export default function AdminDashboard() {
                           <th className="pb-3 font-bold">Employer</th>
                           <th className="pb-3 font-bold">Size</th>
                           <th className="pb-3 font-bold">Uploaded Date</th>
-                          <th className="pb-3 font-bold">Knowledge Base</th>
                           <th className="pb-3 font-bold text-right pr-2">Actions</th>
                         </tr>
                       </thead>
@@ -2453,21 +2441,13 @@ export default function AdminDashboard() {
                                 {formatUploadDate(jd.upload_date)}
                               </td>
 
-                              <td className="py-3.5 whitespace-nowrap">
-                                <KbStatusBadge
-                                  statusEntry={jdKbStatus}
-                                  storedChunkCount={jd.knowledge_base_chunk_count}
-                                  isRegistered
-                                />
-                              </td>
-
                               <td className="py-3.5 text-right pr-2 whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2 justify-end">
-                                  {/* Generate & Store Chunks Button */}
-                                  <GenerateChunksButton
+                                  {/* KB Status Badge or Generate & Store Chunks Button */}
+                                  <KbActionControl
+                                    statusEntry={jdKbStatus}
+                                    storedChunkCount={jd.knowledge_base_chunk_count}
                                     onClick={() => handleIngestJd(jd)}
-                                    isProcessing={isIngestingThis}
-                                    isFailed={jdKbStatus?.state === 'failed'}
                                     disabled={isDeletingThis || isIngestingThis}
                                     title={`Generate & Store Chunks for ${jd.job_title}`}
                                   />

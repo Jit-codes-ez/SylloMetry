@@ -1,6 +1,7 @@
-import React from 'react';
-import { ShieldCheck, Mail } from 'lucide-react';
+import React, { useState } from 'react';
+import { ShieldCheck, Mail, Globe } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { DEVELOPERS } from '@/data/developers';
 
 function GithubIcon({ className = 'w-4 h-4' }) {
   return (
@@ -20,11 +21,142 @@ function GithubIcon({ className = 'w-4 h-4' }) {
   );
 }
 
+function LinkedinIcon({ className = 'w-4 h-4' }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-2-2 2 2 0 0 0-2 2v7h-4v-7a6 6 0 0 1 6-6z" />
+      <rect width="4" height="12" x="2" y="9" />
+      <circle cx="4" cy="4" r="2" />
+    </svg>
+  );
+}
+
+function normalizeExternalUrl(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getInitials(name) {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function InlineDeveloperItem({ developer }) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  const name = typeof developer?.name === 'string' ? developer.name.trim() : '';
+  if (!name) return null;
+
+  const role = typeof developer?.role === 'string' ? developer.role.trim() : '';
+  const description =
+    typeof developer?.description === 'string' ? developer.description.trim() : '';
+  const photo = typeof developer?.photo === 'string' ? developer.photo.trim() : '';
+  const showPhoto = Boolean(photo) && !imgFailed;
+
+  const socialLinks = [
+    {
+      key: 'github',
+      label: `${name} on GitHub`,
+      url: normalizeExternalUrl(developer?.github),
+      Icon: GithubIcon,
+    },
+    {
+      key: 'linkedin',
+      label: `${name} on LinkedIn`,
+      url: normalizeExternalUrl(developer?.linkedin),
+      Icon: LinkedinIcon,
+    },
+    {
+      key: 'portfolio',
+      label: `${name} personal website`,
+      url: normalizeExternalUrl(developer?.portfolio),
+      Icon: Globe,
+    },
+  ].filter((item) => Boolean(item.url));
+
+  return (
+    <li className="flex items-start gap-3">
+      {showPhoto ? (
+        <img
+          src={photo}
+          alt={`${name} profile photograph`}
+          onError={() => setImgFailed(true)}
+          className="h-12 w-12 shrink-0 rounded-full border border-[#850E35]/20 object-cover bg-white"
+        />
+      ) : (
+        <div
+          aria-hidden="true"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[#850E35]/20 bg-[#850E35] text-xs font-bold tracking-wider text-[#FFFBF1]"
+        >
+          {getInitials(name)}
+        </div>
+      )}
+
+      <div className="min-w-0 space-y-1">
+        <div className="text-sm font-bold text-[#850E35] leading-snug">{name}</div>
+
+        {role && (
+          <div className="text-[11px] font-medium text-[#850E35]/75 leading-snug">{role}</div>
+        )}
+
+        {description && (
+          <p className="text-[11px] text-[#850E35]/65 leading-relaxed">{description}</p>
+        )}
+
+        {socialLinks.length > 0 && (
+          <div className="flex items-center gap-2 pt-0.5">
+            {socialLinks.map(({ key, label, url, Icon: SocialIcon }) => (
+              <a
+                key={key}
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={label}
+                title={label}
+                className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#850E35]/20 bg-white/70 text-[#850E35] transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#850E35]"
+              >
+                <SocialIcon className="h-3.5 w-3.5" />
+              </a>
+            ))}
+          </div>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export default function Footer() {
+  const developers = Array.isArray(DEVELOPERS)
+    ? DEVELOPERS.filter((dev) => typeof dev?.name === 'string' && dev.name.trim())
+    : [];
+
   return (
     <footer className="bg-[#FFF5E4]/80 border-t border-[#850E35]/15 text-[#850E35]/70 text-xs py-14">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-8 mb-12">
+        <div className="grid grid-cols-1 md:grid-cols-6 gap-8 mb-12">
           {/* Brand & Tagline */}
           <div className="md:col-span-2 space-y-3">
             <a href="/" className="inline-block select-none group">
@@ -104,6 +236,27 @@ export default function Footer() {
                 <Mail className="w-4 h-4" />
               </a>
             </div>
+          </div>
+
+          {/* Meet the Developers Column (Inline) */}
+          <div className="md:col-span-2">
+            <div className="font-bold uppercase tracking-wider text-[#850E35] text-[11px] mb-1">
+              MEET THE DEVELOPERS
+            </div>
+            <p className="text-[11px] text-[#850E35]/70 mb-4">
+              The people behind SylloMetry
+            </p>
+
+            {developers.length > 0 && (
+              <ul className="space-y-4">
+                {developers.map((developer, index) => (
+                  <InlineDeveloperItem
+                    key={developer.id || `${developer.name}-${index}`}
+                    developer={developer}
+                  />
+                ))}
+              </ul>
+            )}
           </div>
         </div>
 

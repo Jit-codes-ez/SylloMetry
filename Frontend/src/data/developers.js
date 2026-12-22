@@ -18,7 +18,7 @@ export const DEVELOPERS = [
   {
     id: 'jit-hazra',
     name: 'Jit Hazra',
-    role: 'Full Stack Developer',
+    role: 'AI & Systems Architect',
     photo: '/developers/Jit Hazra.jpeg',
     github: 'https://github.com/Jit-codes-ez',
     linkedin: 'https://www.linkedin.com/in/jit-hazra/',
@@ -27,7 +27,7 @@ export const DEVELOPERS = [
   {
     id: 'saini-paul',
     name: 'Saini Paul',
-    role: 'Full Stack Developer',
+    role: 'Product & Frontend Designer',
     photo: '/developers/Saini Paul.jpeg',
     github: 'https://github.com/Saini-Codes',
     linkedin: 'https://www.linkedin.com/in/saini-codes/',

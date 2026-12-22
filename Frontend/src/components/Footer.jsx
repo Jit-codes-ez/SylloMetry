@@ -155,10 +155,10 @@ export default function Footer() {
 
   return (
     <footer className="bg-[#FFF5E4]/80 border-t border-[#850E35]/15 text-[#850E35]/70 text-xs py-14">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-6 gap-8 mb-12">
+      <div className="max-w-7xl mx-auto px-4 sm:px-2 lg:px-2">
+        <div className="flex flex-col md:flex-row md:justify-between gap-10 mb-12">
           {/* Brand & Tagline */}
-          <div className="md:col-span-2 space-y-3">
+          <div className="space-y-3">
             <a href="/" className="inline-block select-none group">
               <img
                 src="/banner.png"
@@ -167,13 +167,11 @@ export default function Footer() {
               />
             </a>
 
-            <p className="text-[#850E35]/70 max-w-2xl leading-relaxed text-lg font-semibold">
-              Curriculum evolved by AI, Validated by industry.
-            </p>
-
-            <div className="pt-2 text-[11px] text-[#850E35]/60 font-mono flex items-center gap-1.5 font-bold">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#850E35]" />
-              <span className="font-bold">MCA Academic Research Initiative</span>
+            <div className="pt-2 text-[15px] text-[#850E35]/60 font-mono flex items-center gap-1.5 font-bold">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#850E35]" />
+              <span className="font-bold sm:whitespace-nowrap">
+                Curriculum evolved by AI, Validated by industry.
+              </span>
             </div>
           </div>
 
@@ -217,29 +215,34 @@ export default function Footer() {
             </div>
 
             {/* Social & Connect Icon Buttons - Positioned lower above the notice */}
-            <div className="flex items-center gap-2.5 pt-8 mt-auto">
-              <a
-                href="https://github.com/Jit-codes-ez/SylloMetry"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="SylloMetry GitHub Repository"
-                className="flex items-center justify-center w-9 h-9 rounded-xl border border-[#850E35]/20 bg-white/70 text-[#850E35] shadow-xs transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] hover:shadow-md hover:scale-105 active:scale-95"
-              >
-                <GithubIcon className="w-4 h-4" />
-              </a>
+            <div className="pt-8 mt-auto w-fit">
+              <div className="font-bold uppercase tracking-wider text-[#850E35] text-[11px] mb-3">
+                SylloMetry Socials
+              </div>
+              <div className="flex justify-center items-center gap-2.5">
+                <a
+                  href="https://github.com/Jit-codes-ez/SylloMetry"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="SylloMetry GitHub Repository"
+                  className="flex items-center justify-center w-9 h-9 rounded-xl border border-[#850E35]/20 bg-white/70 text-[#850E35] shadow-xs transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] hover:shadow-md hover:scale-105 active:scale-95"
+                >
+                  <GithubIcon className="w-4 h-4" />
+                </a>
 
-              <a
-                href="mailto:syllometry@gmail.com"
-                aria-label="Contact SylloMetry via Email"
-                className="flex items-center justify-center w-9 h-9 rounded-xl border border-[#850E35]/20 bg-white/70 text-[#850E35] shadow-xs transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] hover:shadow-md hover:scale-105 active:scale-95"
-              >
-                <Mail className="w-4 h-4" />
-              </a>
+                <a
+                  href="mailto:syllometry@gmail.com"
+                  aria-label="Contact SylloMetry via Email"
+                  className="flex items-center justify-center w-9 h-9 rounded-xl border border-[#850E35]/20 bg-white/70 text-[#850E35] shadow-xs transition-all duration-200 hover:bg-[#850E35] hover:text-[#FFFBF1] hover:border-[#850E35] hover:shadow-md hover:scale-105 active:scale-95"
+                >
+                  <Mail className="w-4 h-4" />
+                </a>
+              </div>
             </div>
           </div>
 
           {/* Meet the Developers Column (Inline) */}
-          <div className="md:col-span-2">
+          <div className="md:col-span-2 md:justify-self-end">
             <div className="font-bold uppercase tracking-wider text-[#850E35] text-[11px] mb-1">
               MEET THE DEVELOPERS
             </div>

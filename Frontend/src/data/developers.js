@@ -16,15 +16,6 @@
  */
 export const DEVELOPERS = [
   {
-    id: 'jit-hazra',
-    name: 'Jit Hazra',
-    role: 'AI & Systems Architect',
-    photo: '/developers/Jit Hazra.jpeg',
-    github: 'https://github.com/Jit-codes-ez',
-    linkedin: 'https://www.linkedin.com/in/jit-hazra/',
-    portfolio: 'https://jithazra.vercel.app/',
-  },
-  {
     id: 'saini-paul',
     name: 'Saini Paul',
     role: 'Product & Frontend Designer',
@@ -32,5 +23,14 @@ export const DEVELOPERS = [
     github: 'https://github.com/Saini-Codes',
     linkedin: 'https://www.linkedin.com/in/saini-codes/',
     portfolio: 'https://sainipaul.vercel.app/',
+  },
+    {
+    id: 'jit-hazra',
+    name: 'Jit Hazra',
+    role: 'AI & Systems Architect',
+    photo: '/developers/Jit Hazra.jpeg',
+    github: 'https://github.com/Jit-codes-ez',
+    linkedin: 'https://www.linkedin.com/in/jit-hazra/',
+    portfolio: 'https://jithazra.vercel.app/',
   },
 ];

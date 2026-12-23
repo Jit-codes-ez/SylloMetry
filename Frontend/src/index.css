@@ -224,6 +224,20 @@
   animation: spin-glare var(--duration, 8s) linear infinite;
 }
 
+/* Native modal <dialog> scroll containment and backdrop styling */
+dialog.syllometry-modal:modal {
+  overscroll-behavior: contain;
+  max-height: calc(100dvh - 1.5rem);
+  overflow: hidden;
+}
+
+dialog.syllometry-modal::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(18, 2, 8, 0.55);
+  backdrop-filter: blur(4px);
+}
+
 
 
 

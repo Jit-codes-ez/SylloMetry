@@ -2,6 +2,7 @@ import React, { useMemo, useState, useEffect } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
   BarChart3,
@@ -32,6 +33,11 @@ import {
 } from "recharts";
 import { Button2 } from "@/components/Button2";
 import { DashboardSkeleton } from "@/components/ClassicSkeleton";
+import {
+  getAcademicDocument,
+  getAcademicEvidence,
+  listAcademicDocuments,
+} from "@/lib/apiClient";
 
 const growthData = [
   { month: "Apr", score: 54 },
@@ -561,7 +567,7 @@ function CareerSimulationLab() {
 }
 
 export default function Analytics({ isLoading = false }) {
-  const { user } = useAuth();
+  const { user, signOut } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -569,33 +575,187 @@ export default function Analytics({ isLoading = false }) {
   const requestedDocumentId =
     searchParams.get("documentId") || location.state?.documentId || null;
 
-  const savedCurriculumState = useMemo(() => {
-    try {
-      const raw = localStorage.getItem("syllometry_curriculum_state");
-      if (!raw) return null;
-      return JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  }, []);
-
-  const isAnalyzed = Boolean(
-    savedCurriculumState?.analysisComplete && savedCurriculumState?.files?.length > 0
-  );
-
-  const curriculumDocName =
-    location.state?.documentName ||
-    savedCurriculumState?.files?.[0]?.name ||
-    (requestedDocumentId ? `Document #${requestedDocumentId}` : null);
+  const [isCheckingReadiness, setIsCheckingReadiness] = useState(true);
+  const [verifiedDocument, setVerifiedDocument] = useState(null);
+  const [verifiedEvidenceCount, setVerifiedEvidenceCount] = useState(0);
+  const [readinessError, setReadinessError] = useState(null);
 
   useEffect(() => {
-    if (!isAnalyzed) {
-      // Direct access without analyzed curriculum redirects to dashboard with warning modal
-      navigate("/dashboard?warn=no_curriculum", { replace: true });
-    }
-  }, [isAnalyzed, navigate]);
+    let isCurrent = true;
+    const controller = new AbortController();
 
-  if (isLoading || !isAnalyzed) {
+    async function verifyAnalyticsReadiness() {
+      setIsCheckingReadiness(true);
+      setReadinessError(null);
+      setVerifiedDocument(null);
+      setVerifiedEvidenceCount(0);
+
+      const handleExpiredSession = async () => {
+        try {
+          await signOut();
+        } catch {
+          // Ignore signOut cleanup errors
+        }
+        if (isCurrent) {
+          navigate("/signin", { replace: true });
+        }
+      };
+
+      const redirectUnready = () => {
+        if (isCurrent) {
+          navigate("/dashboard?warn=no_curriculum", { replace: true });
+        }
+      };
+
+      try {
+        if (requestedDocumentId !== null && requestedDocumentId !== undefined && String(requestedDocumentId).trim() !== "") {
+          const numericId = Number(requestedDocumentId);
+          if (!Number.isInteger(numericId) || numericId <= 0) {
+            redirectUnready();
+            return;
+          }
+
+          const [docRes, evRes] = await Promise.all([
+            getAcademicDocument(numericId, { signal: controller.signal }),
+            getAcademicEvidence(numericId, { limit: 1, offset: 0 }, { signal: controller.signal }),
+          ]);
+
+          if (!isCurrent) return;
+
+          const doc = docRes?.document;
+          const totalEvidence =
+            typeof evRes?.total_count === "number"
+              ? evRes.total_count
+              : Array.isArray(evRes?.evidence)
+              ? evRes.evidence.length
+              : 0;
+          const hasEvidenceRow = Array.isArray(evRes?.evidence) && evRes.evidence.length > 0;
+
+          if (
+            doc?.is_analyzed === true &&
+            (doc?.approved_skills_count || 0) > 0 &&
+            totalEvidence > 0 &&
+            hasEvidenceRow
+          ) {
+            setVerifiedDocument(doc);
+            setVerifiedEvidenceCount(totalEvidence);
+            setIsCheckingReadiness(false);
+            return;
+          }
+
+          redirectUnready();
+          return;
+        }
+
+        // Direct navigation without documentId: paginate safely until an approved document with persisted evidence is found
+        const batchLimit = 50;
+        const maxDocsScan = 500;
+        let nextOffset = 0;
+
+        while (nextOffset < maxDocsScan && isCurrent) {
+          const listRes = await listAcademicDocuments(
+            { limit: batchLimit, offset: nextOffset },
+            { signal: controller.signal }
+          );
+          if (!isCurrent) return;
+
+          const batch = Array.isArray(listRes?.documents) ? listRes.documents : [];
+          const totalCount =
+            typeof listRes?.total_count === "number" ? listRes.total_count : batch.length;
+
+          const approvedCandidates = batch.filter(
+            (doc) => doc?.is_analyzed === true && (doc?.approved_skills_count || 0) > 0
+          );
+
+          for (const candidate of approvedCandidates) {
+            const evRes = await getAcademicEvidence(
+              candidate.document_id,
+              { limit: 1, offset: 0 },
+              { signal: controller.signal }
+            );
+            if (!isCurrent) return;
+
+            const totalEvidence =
+              typeof evRes?.total_count === "number"
+                ? evRes.total_count
+                : Array.isArray(evRes?.evidence)
+                ? evRes.evidence.length
+                : 0;
+            const hasEvidenceRow = Array.isArray(evRes?.evidence) && evRes.evidence.length > 0;
+
+            if (totalEvidence > 0 && hasEvidenceRow) {
+              setVerifiedDocument(candidate);
+              setVerifiedEvidenceCount(totalEvidence);
+              setIsCheckingReadiness(false);
+              return;
+            }
+          }
+
+          nextOffset += batch.length;
+          if (batch.length === 0 || nextOffset >= totalCount || batch.length < batchLimit) {
+            break;
+          }
+        }
+
+        redirectUnready();
+      } catch (err) {
+        if (!isCurrent || err?.name === "AbortError" || err?.isAborted) return;
+        if (err?.status === 401) {
+          await handleExpiredSession();
+          return;
+        }
+        if (err?.status === 400 || err?.status === 404) {
+          redirectUnready();
+          return;
+        }
+        setReadinessError(
+          "Unable to load verified curriculum analytics right now. Please return to your dashboard and try again."
+        );
+        setIsCheckingReadiness(false);
+      }
+    }
+
+    verifyAnalyticsReadiness();
+
+    return () => {
+      isCurrent = false;
+      controller.abort();
+    };
+  }, [requestedDocumentId, navigate, signOut]);
+
+  const curriculumDocName =
+    verifiedDocument?.document_name ||
+    location.state?.documentName ||
+    (verifiedDocument?.document_id ? `Syllabus #${verifiedDocument.document_id}` : null);
+
+  if (isLoading || isCheckingReadiness) {
+    return <DashboardSkeleton theme="syllometry" shimmer={true} />;
+  }
+
+  if (readinessError) {
+    return (
+      <div className="min-h-screen bg-[#FFFBF1] text-[#850E35] pt-28 pb-16 px-4">
+        <div className="mx-auto max-w-lg rounded-3xl border border-[#850E35]/15 bg-white p-8 text-center shadow-sm">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-200 bg-amber-50 text-amber-600">
+            <AlertTriangle size={26} />
+          </div>
+          <h1 className="text-xl font-bold text-[#850E35]">Analytics Unavailable</h1>
+          <p className="mt-2 text-xs sm:text-sm leading-relaxed text-[#850E35]/70">
+            {readinessError}
+          </p>
+          <Link
+            to="/dashboard"
+            className="mt-6 inline-flex items-center justify-center gap-2 rounded-xl bg-[#850E35] px-5 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-[#6e092c]"
+          >
+            <ArrowLeft size={14} />
+            <span>Back to Dashboard</span>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  if (!verifiedDocument) {
     return <DashboardSkeleton theme="syllometry" shimmer={true} />;
   }
 
@@ -638,7 +798,10 @@ export default function Analytics({ isLoading = false }) {
                 </span>
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF5E4] text-[#850E35] border border-[#850E35]/15 text-[11px] font-semibold">
                   <Code2 size={13} />
-                  <span>18 Skills Extracted</span>
+                  <span>
+                    {verifiedEvidenceCount} Verified{" "}
+                    {verifiedEvidenceCount === 1 ? "Skill" : "Skills"}
+                  </span>
                 </span>
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF5E4] text-[#850E35] border border-[#850E35]/15 text-[11px] font-semibold">
                   <Target size={13} />
@@ -685,7 +848,9 @@ export default function Analytics({ isLoading = false }) {
                 )}
               </h3>
               <p className="text-xs text-emerald-700/80">
-                18 technical skills tracked and benchmarked against current hiring standards.
+                {verifiedEvidenceCount} approved syllabus skill{" "}
+                {verifiedEvidenceCount === 1 ? "evidence record" : "evidence records"} verified for
+                this curriculum.
               </p>
             </div>
           </div>

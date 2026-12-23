@@ -798,8 +798,15 @@ async def get_extraction_job_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Extraction job '{job_id}' not found.",
         )
+    if job.get("source_type") == "academic":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Extraction job '{job_id}' not found.",
+        )
     if job.get("source_type") == SOURCE_JOB_DESCRIPTION:
-        job = enrich_jd_job_with_canonical_matches(job)
+        enriched_job = enrich_jd_job_with_canonical_matches(job)
+        if enriched_job is not None:
+            job = enriched_job
     return JobStatusResponse(**job)
 
 
@@ -899,6 +906,11 @@ async def retry_failed_windows_endpoint(
 ) -> Dict[str, Any]:
     try:
         return retry_failed_windows_for_job(job_id=job_id, admin_email=current_admin.email)
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(ve),
+        )
     except Exception as e:
         logger.exception("Failed to retry windows for job %s: %s", job_id, str(e))
         raise HTTPException(

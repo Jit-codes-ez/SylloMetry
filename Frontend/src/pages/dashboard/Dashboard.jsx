@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import FileUpload, { getReadableFileSize } from "@/components/FileUpload";
+import AcademicAnalysisModal from "@/components/AcademicAnalysisModal";
 import { DashboardSkeleton } from "@/components/ClassicSkeleton";
 import { motion, AnimatePresence } from "motion/react";
 import CardGlare from "@/components/CardGlare";
@@ -445,8 +446,12 @@ export default function Dashboard({ isLoading = false }) {
                               type="button"
                               onClick={() => handleAnalyzeCurriculum(doc)}
                               disabled={deletingId !== null}
-                              className="rounded-xl border border-transparent p-2 text-[#850E35]/50 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 cursor-pointer"
-                              title={`Analyze ${doc.document_name}`}
+                              className="rounded-xl border border-transparent p-2 text-[#850E35]/75 transition hover:border-[#850E35]/25 hover:bg-[#FFF5E4] hover:text-[#850E35] disabled:opacity-40 cursor-pointer"
+                              title={
+                                isAnalyzed
+                                  ? `View approved analysis status for ${doc.document_name}`
+                                  : `Analyze ${doc.document_name}`
+                              }
                               aria-label={`Analyze ${doc.document_name}`}
                             >
                               <Play size={13} />
@@ -525,61 +530,28 @@ export default function Dashboard({ isLoading = false }) {
       </div>
 
       {/* =========================================================
-          ANALYSIS STAGE NOTICE MODAL (Real Analysis Pending Next Stage)
+          ACADEMIC SYLLABUS ANALYSIS, REVIEW & APPROVAL MODAL
       ========================================================== */}
-      <AnimatePresence>
-        {analysisTargetDoc && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setAnalysisTargetDoc(null)}
-              className="fixed inset-0 bg-black/50 backdrop-blur-xs"
-            />
-
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              transition={{ duration: 0.2 }}
-              className="relative w-full max-w-md rounded-3xl bg-white p-6 sm:p-8 shadow-2xl border border-[#850E35]/15 z-10 overflow-hidden text-center"
-            >
-              <button
-                type="button"
-                onClick={() => setAnalysisTargetDoc(null)}
-                className="absolute right-5 top-5 p-1.5 rounded-xl text-[#850E35]/60 hover:text-[#850E35] hover:bg-[#FFF5E4] transition-colors cursor-pointer"
-                aria-label="Close modal"
-              >
-                <X size={18} />
-              </button>
-
-              <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#FFF5E4] border border-[#850E35]/15 text-[#850E35] shadow-xs">
-                <Sparkles size={26} />
-              </div>
-
-              <h3 className="text-xl font-bold tracking-tight text-[#850E35]">
-                Document Ready for Analysis
-              </h3>
-
-              <p className="mt-2 text-xs sm:text-sm text-[#850E35]/75 leading-relaxed">
-                <strong>{analysisTargetDoc.document_name}</strong> (Document ID #{analysisTargetDoc.document_id}
-                {typeof analysisTargetDoc.page_count === "number" ? `, ${analysisTargetDoc.page_count} pages` : ""})
-                is saved in your account. Automated syllabus skill extraction and benchmarking
-                will be connected in the next implementation stage.
-              </p>
-
-              <button
-                type="button"
-                onClick={() => setAnalysisTargetDoc(null)}
-                className="mt-6 w-full rounded-xl bg-[#850E35] py-3 text-xs font-bold text-white shadow-sm hover:bg-[#6e092c] transition-colors cursor-pointer"
-              >
-                Close
-              </button>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      <AcademicAnalysisModal
+        isOpen={Boolean(analysisTargetDoc)}
+        document={analysisTargetDoc}
+        onClose={() => setAnalysisTargetDoc(null)}
+        onApproved={async (approvedDoc) => {
+          if (approvedDoc?.document_id) {
+            setAnalysisTargetDoc((prev) =>
+              prev?.document_id === approvedDoc.document_id ? approvedDoc : prev
+            );
+          }
+          await fetchDocuments(offset);
+          notificationIdRef.current += 1;
+          setTopNotification({
+            id: notificationIdRef.current,
+            message: "Syllabus skills approved and saved",
+          });
+        }}
+        onOpenAnalytics={(doc) => handleOpenAnalytics(doc)}
+        onAuthFailure={handleAuthFailure}
+      />
 
       {/* =========================================================
           WARNING MODAL: Curriculum Analysis Required
@@ -620,7 +592,7 @@ export default function Dashboard({ isLoading = false }) {
               </h3>
 
               <p className="mt-2 text-xs sm:text-sm text-[#850E35]/70 leading-relaxed max-w-sm mx-auto">
-                Analytics are only available after uploading and analyzing your academic syllabus PDF.
+                Analytics are only available after uploading, analyzing, and approving your academic syllabus PDF.
               </p>
             </motion.div>
           </div>

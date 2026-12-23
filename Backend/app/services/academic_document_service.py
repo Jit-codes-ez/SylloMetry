@@ -20,6 +20,13 @@ from app.services.industry_storage_service import (
     PDF_MAGIC_NUMBER,
 )
 from app.services.pdf_extraction_service import extract_pages_from_bytes
+from app.services.review_session_store import (
+    APPROVAL_APPROVED,
+    APPROVAL_PENDING_REVIEW,
+    REVIEWABLE_JOB_STATUSES,
+    SOURCE_ACADEMIC,
+    get_latest_jobs_for_documents,
+)
 
 logger = logging.getLogger("app.services.academic_document")
 
@@ -85,7 +92,32 @@ class AcademicDocumentService:
         return f"{clean_stem}.pdf"
 
     @staticmethod
-    def _to_item(row: Dict[str, Any]) -> AcademicDocumentItem:
+    def _to_item(
+        row: Dict[str, Any],
+        *,
+        latest_job: Optional[Dict[str, Any]] = None,
+        approved_evidence_count: int = 0,
+    ) -> AcademicDocumentItem:
+        extraction_status = latest_job.get("status") if latest_job else "not_started"
+        summary_data = (latest_job.get("summary_data") or {}) if latest_job else {}
+        approval_status = summary_data.get("approval_status")
+        if approval_status is None and extraction_status in REVIEWABLE_JOB_STATUSES:
+            approval_status = APPROVAL_PENDING_REVIEW
+
+        safe_count = max(0, int(approved_evidence_count or 0))
+        is_analyzed = bool(approval_status == APPROVAL_APPROVED and safe_count > 0)
+
+        if is_analyzed:
+            analysis_status = "completed"
+        elif extraction_status in REVIEWABLE_JOB_STATUSES:
+            analysis_status = (
+                APPROVAL_PENDING_REVIEW
+                if approval_status == APPROVAL_APPROVED
+                else (approval_status or APPROVAL_PENDING_REVIEW)
+            )
+        else:
+            analysis_status = extraction_status
+
         return AcademicDocumentItem(
             document_id=int(row["document_id"]),
             user_id=str(row["user_id"]),
@@ -95,7 +127,47 @@ class AcademicDocumentService:
             mime_type=str(row.get("mime_type") or "application/pdf"),
             page_count=row.get("page_count"),
             created_at=row.get("created_at"),
+            extraction_status=extraction_status,
+            approval_status=approval_status,
+            analysis_status=analysis_status,
+            is_analyzed=is_analyzed,
+            approved_skills_count=safe_count,
         )
+
+    @staticmethod
+    def _load_status_enrichment(
+        admin_client: Any,
+        rows: List[Dict[str, Any]],
+        owner_id: str,
+    ) -> tuple[Dict[int, Dict[str, Any]], Dict[int, int]]:
+        """Loads latest owner-scoped SQLite job status and permanent evidence counts safely."""
+        doc_ids = [int(r["document_id"]) for r in rows if r.get("document_id") is not None]
+        if not doc_ids:
+            return {}, {}
+
+        latest_jobs: Dict[int, Dict[str, Any]] = {}
+        try:
+            latest_jobs = get_latest_jobs_for_documents(
+                doc_ids,
+                source_type=SOURCE_ACADEMIC,
+                owner_user_id=owner_id,
+            )
+        except Exception as job_err:
+            logger.warning("Could not load latest SQLite jobs for document enrichment: %s", str(job_err))
+
+        evidence_counts: Dict[int, int] = {}
+        try:
+            from app.services.academic_skill_service import AcademicSkillService
+
+            evidence_counts = AcademicSkillService.get_approved_evidence_counts_for_user(
+                admin_client,
+                doc_ids,
+                owner_id,
+            )
+        except Exception as ev_err:
+            logger.warning("Could not load permanent academic_skill_evidence counts: %s", str(ev_err))
+
+        return latest_jobs, evidence_counts
 
     def _fetch_owned_row(self, admin_client, document_id: int, user_id: str) -> Dict[str, Any]:
         """Queries academic_documents strictly scoped by both document_id and user_id."""
@@ -345,9 +417,17 @@ class AcademicDocumentService:
                 detail="Failed to retrieve academic documents.",
             )
 
+        latest_jobs, evidence_counts = self._load_status_enrichment(admin_client, rows, owner_id)
         return AcademicDocumentListResponse(
             success=True,
-            documents=[self._to_item(r) for r in rows],
+            documents=[
+                self._to_item(
+                    r,
+                    latest_job=latest_jobs.get(int(r["document_id"])),
+                    approved_evidence_count=evidence_counts.get(int(r["document_id"]), 0),
+                )
+                for r in rows
+            ],
             total_count=total_count,
             limit=limit,
             offset=safe_offset,
@@ -362,7 +442,16 @@ class AcademicDocumentService:
         owner_id = self._validate_user_uuid(user_id)
         admin_client = self._get_admin_client()
         row = self._fetch_owned_row(admin_client, document_id, owner_id)
-        return AcademicDocumentResponse(success=True, document=self._to_item(row))
+        latest_jobs, evidence_counts = self._load_status_enrichment(admin_client, [row], owner_id)
+        doc_id = int(row["document_id"])
+        return AcademicDocumentResponse(
+            success=True,
+            document=self._to_item(
+                row,
+                latest_job=latest_jobs.get(doc_id),
+                approved_evidence_count=evidence_counts.get(doc_id, 0),
+            ),
+        )
 
     def delete_academic_document(
         self,

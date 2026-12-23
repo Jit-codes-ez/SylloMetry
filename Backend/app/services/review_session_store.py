@@ -4,7 +4,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("app.services.review_session_store")
 
@@ -15,7 +15,23 @@ _DB_PATH = _DATA_DIR / "review_staging.db"
 
 SOURCE_INDUSTRY = "industry"
 SOURCE_JOB_DESCRIPTION = "job_description"
-VALID_SOURCE_TYPES = (SOURCE_INDUSTRY, SOURCE_JOB_DESCRIPTION)
+SOURCE_ACADEMIC = "academic"
+VALID_SOURCE_TYPES = (SOURCE_INDUSTRY, SOURCE_JOB_DESCRIPTION, SOURCE_ACADEMIC)
+ACTIVE_JOB_STATUSES = ("in_progress", "running")
+REVIEWABLE_JOB_STATUSES = ("completed", "completed_with_warnings")
+
+APPROVAL_PENDING_REVIEW = "pending_review"
+APPROVAL_REVIEW_IN_PROGRESS = "review_in_progress"
+APPROVAL_APPROVING = "approving"
+APPROVAL_APPROVED = "approved"
+APPROVAL_FAILED = "approval_failed"
+VALID_APPROVAL_STATUSES = (
+    APPROVAL_PENDING_REVIEW,
+    APPROVAL_REVIEW_IN_PROGRESS,
+    APPROVAL_APPROVING,
+    APPROVAL_APPROVED,
+    APPROVAL_FAILED,
+)
 
 
 def normalize_source_type(source_type: Optional[str]) -> str:
@@ -95,6 +111,8 @@ def init_staging_db() -> None:
             )
         if "source_key" not in ej_cols:
             conn.execute("ALTER TABLE extraction_jobs ADD COLUMN source_key TEXT;")
+        if "owner_user_id" not in ej_cols:
+            conn.execute("ALTER TABLE extraction_jobs ADD COLUMN owner_user_id TEXT;")
 
         conn.execute(
             """
@@ -114,6 +132,12 @@ def init_staging_db() -> None:
             """
             CREATE INDEX IF NOT EXISTS idx_extraction_jobs_source_key
             ON extraction_jobs (source_key, created_at DESC);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_extraction_jobs_source_owner
+            ON extraction_jobs (source_key, owner_user_id, created_at DESC);
             """
         )
 
@@ -183,11 +207,13 @@ init_staging_db()
 # -----------------------------------------------------------------------------
 
 def _row_to_job_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "job_id": row["job_id"],
         "document_id": row["document_id"],
         "source_type": row["source_type"] or SOURCE_INDUSTRY,
         "source_key": row["source_key"] or make_source_key(row["document_id"], row["source_type"]),
+        "owner_user_id": row["owner_user_id"] if "owner_user_id" in keys else None,
         "status": row["status"],
         "total_windows": row["total_windows"],
         "processed_windows": row["processed_windows"],
@@ -215,24 +241,43 @@ def save_extraction_job(
     summary_data: Optional[Dict[str, Any]] = None,
     error: Optional[str] = None,
     source_type: str = SOURCE_INDUSTRY,
-) -> None:
-    """Persists or updates a source-isolated extraction job record."""
+    owner_user_id: Optional[str] = None,
+    require_active: bool = False,
+) -> bool:
+    """
+    Persists or updates a source- and owner-isolated extraction job record.
+    Returns True if a row was inserted or updated, or False when blocked by an
+    active/cancelled guard (such as attempting to finalize an already cancelled job).
+    """
     now = time.time()
     norm_source = normalize_source_type(source_type)
+    clean_owner = owner_user_id.strip() if isinstance(owner_user_id, str) and owner_user_id.strip() else None
+    if norm_source == SOURCE_ACADEMIC and not clean_owner:
+        raise ValueError("owner_user_id is required when storing academic extraction jobs.")
+
     source_key = make_source_key(document_id, norm_source)
     failed_json = json.dumps(failed_windows or [])
     extraction_json = json.dumps(extraction_data or [])
     summary_json = json.dumps(summary_data or {})
 
+    if status == "cancelled" or require_active:
+        conflict_where = " WHERE extraction_jobs.status IN ('in_progress', 'running')"
+    else:
+        conflict_where = " WHERE extraction_jobs.status != 'cancelled'"
+    if clean_owner is not None:
+        conflict_where += " AND (extraction_jobs.owner_user_id IS NULL OR extraction_jobs.owner_user_id = excluded.owner_user_id)"
+
     with _get_connection() as conn:
+        before_changes = conn.total_changes
         conn.execute(
-            """
+            f"""
             INSERT INTO extraction_jobs (
-                job_id, document_id, source_type, source_key, status, total_windows, processed_windows,
-                failed_windows, items_count, current_step, extraction_data, summary_data,
-                error, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                job_id, document_id, source_type, source_key, owner_user_id, status,
+                total_windows, processed_windows, failed_windows, items_count, current_step,
+                extraction_data, summary_data, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
+                owner_user_id = COALESCE(excluded.owner_user_id, extraction_jobs.owner_user_id),
                 status = excluded.status,
                 total_windows = excluded.total_windows,
                 processed_windows = excluded.processed_windows,
@@ -242,13 +287,14 @@ def save_extraction_job(
                 extraction_data = excluded.extraction_data,
                 summary_data = excluded.summary_data,
                 error = excluded.error,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at{conflict_where}
             """,
             (
                 job_id,
                 document_id,
                 norm_source,
                 source_key,
+                clean_owner,
                 status,
                 total_windows,
                 processed_windows,
@@ -262,26 +308,95 @@ def save_extraction_job(
                 now,
             ),
         )
+        return (conn.total_changes - before_changes) > 0
+
+
+def cancel_active_extraction_job(
+    job_id: str,
+    *,
+    current_step: str,
+    error: str,
+    source_type: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+) -> bool:
+    """
+    Atomically transitions an extraction job in SQLite from an active state
+    (`in_progress` or `running`) to `cancelled`. Returns True iff a row was updated.
+    """
+    norm_source = normalize_source_type(source_type) if source_type is not None else None
+    clauses = ["job_id = ?", "status IN ('in_progress', 'running')"]
+    params: List[Any] = [job_id]
+
+    if norm_source is not None:
+        clauses.append("source_type = ?")
+        params.append(norm_source)
+
+    if norm_source == SOURCE_ACADEMIC:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            raise ValueError("owner_user_id is required when cancelling academic extraction jobs.")
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+    elif owner_user_id is not None:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            return False
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+
+    now = time.time()
+    sql = (
+        "UPDATE extraction_jobs "
+        "SET status = 'cancelled', current_step = ?, error = ?, updated_at = ? "
+        f"WHERE {' AND '.join(clauses)}"
+    )
+    with _get_connection() as conn:
+        before_changes = conn.total_changes
+        conn.execute(sql, (current_step, error, now, *params))
+        return (conn.total_changes - before_changes) > 0
 
 
 def update_job_progress(job_id: str, done: int, total: int, step: str) -> None:
-    """Updates progress counters in the persistent database."""
+    """Updates progress counters in the persistent database while active."""
     now = time.time()
     with _get_connection() as conn:
         conn.execute(
             """
             UPDATE extraction_jobs
             SET processed_windows = ?, total_windows = ?, current_step = ?, updated_at = ?
-            WHERE job_id = ?
+            WHERE job_id = ? AND status IN ('in_progress', 'running')
             """,
             (done, total, step, now, job_id),
         )
 
 
-def get_extraction_job(job_id: str) -> Optional[Dict[str, Any]]:
-    """Retrieves an extraction job by ID."""
+def get_extraction_job(
+    job_id: str,
+    *,
+    source_type: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Retrieves an extraction job by ID with optional source_type and owner_user_id isolation."""
+    norm_source = normalize_source_type(source_type) if source_type is not None else None
+    clauses = ["job_id = ?"]
+    params: List[Any] = [job_id]
+
+    if norm_source is not None:
+        clauses.append("source_type = ?")
+        params.append(norm_source)
+
+    if norm_source == SOURCE_ACADEMIC:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            raise ValueError("owner_user_id is required when querying academic extraction jobs.")
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+    elif owner_user_id is not None:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            return None
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+
+    sql = f"SELECT * FROM extraction_jobs WHERE {' AND '.join(clauses)} LIMIT 1"
     with _get_connection() as conn:
-        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute(sql, tuple(params)).fetchone()
         if not row:
             return None
         return _row_to_job_dict(row)
@@ -290,34 +405,308 @@ def get_extraction_job(job_id: str) -> Optional[Dict[str, Any]]:
 def get_latest_job_for_document(
     document_id: int,
     source_type: str = SOURCE_INDUSTRY,
+    *,
+    owner_user_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Retrieves the most recent extraction job for a source-scoped document (`source_key`)."""
-    source_key = make_source_key(document_id, source_type)
+    norm_source = normalize_source_type(source_type)
+    source_key = make_source_key(document_id, norm_source)
+
+    clauses = ["source_key = ?"]
+    params: List[Any] = [source_key]
+
+    if norm_source == SOURCE_ACADEMIC:
+        clean_owner = owner_user_id.strip() if isinstance(owner_user_id, str) else ""
+        if not clean_owner:
+            raise ValueError("owner_user_id is required when querying academic extraction jobs.")
+        clauses.append("owner_user_id = ?")
+        params.append(clean_owner)
+    elif owner_user_id is not None:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            return None
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+
+    sql = f"SELECT * FROM extraction_jobs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT 1"
     with _get_connection() as conn:
-        row = conn.execute(
-            "SELECT * FROM extraction_jobs WHERE source_key = ? ORDER BY created_at DESC LIMIT 1",
-            (source_key,),
-        ).fetchone()
+        row = conn.execute(sql, tuple(params)).fetchone()
         if not row:
             return None
         return _row_to_job_dict(row)
 
 
-def get_running_job_for_source(
-    document_id: int,
-    source_type: str = SOURCE_INDUSTRY,
-) -> Optional[Dict[str, Any]]:
-    """Checks persistent SQLite jobs for an active extraction matching `(source_type, document_id)`."""
-    source_key = make_source_key(document_id, source_type)
+def get_latest_jobs_for_documents(
+    document_ids: Sequence[int],
+    source_type: str = SOURCE_ACADEMIC,
+    *,
+    owner_user_id: Optional[str] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Batch-fetches lightweight latest job metadata keyed by `document_id`
+    without deserializing large `extraction_data` payloads.
+    """
+    clean_ids = sorted({int(d) for d in document_ids if isinstance(d, int) and not isinstance(d, bool) and d > 0})
+    if not clean_ids:
+        return {}
+
+    norm_source = normalize_source_type(source_type)
+    source_keys = [make_source_key(doc_id, norm_source) for doc_id in clean_ids]
+    placeholders = ", ".join("?" for _ in source_keys)
+
+    clauses = [f"source_key IN ({placeholders})"]
+    params: List[Any] = list(source_keys)
+
+    if norm_source == SOURCE_ACADEMIC:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            raise ValueError("owner_user_id is required when querying academic extraction jobs.")
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+    elif owner_user_id is not None:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            return {}
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+
+    sql = (
+        "SELECT job_id, document_id, source_type, source_key, owner_user_id, status, "
+        "total_windows, processed_windows, items_count, current_step, summary_data, "
+        "error, created_at, updated_at "
+        f"FROM extraction_jobs WHERE {' AND '.join(clauses)} "
+        "ORDER BY created_at DESC"
+    )
+    latest_by_doc: Dict[int, Dict[str, Any]] = {}
     with _get_connection() as conn:
+        for row in conn.execute(sql, tuple(params)).fetchall():
+            doc_id = int(row["document_id"])
+            if doc_id in latest_by_doc:
+                continue
+            latest_by_doc[doc_id] = {
+                "job_id": row["job_id"],
+                "document_id": doc_id,
+                "source_type": row["source_type"] or norm_source,
+                "source_key": row["source_key"] or make_source_key(doc_id, norm_source),
+                "owner_user_id": row["owner_user_id"],
+                "status": row["status"],
+                "total_windows": row["total_windows"],
+                "processed_windows": row["processed_windows"],
+                "items_count": row["items_count"],
+                "current_step": row["current_step"],
+                "summary_data": json.loads(row["summary_data"] or "{}"),
+                "error": row["error"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+    return latest_by_doc
+
+
+def remove_staged_academic_item(
+    *,
+    job_id: str,
+    document_id: int,
+    owner_user_id: str,
+    temp_id: str,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Atomically removes a single temporary skill item identified by `temp_id` from an
+    owner-scoped academic extraction job (`academic:{document_id}`) if still reviewable.
+    Returns `(updated_job_dict, reason)` where reason is one of:
+    'removed', 'job_not_found', 'job_not_reviewable', 'already_approved_or_approving', 'item_not_found'.
+    """
+    if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+        raise ValueError("owner_user_id is required when modifying academic extraction items.")
+    clean_owner = owner_user_id.strip()
+    clean_temp_id = (temp_id or "").strip()
+    if not clean_temp_id:
+        return None, "item_not_found"
+
+    source_key = make_source_key(document_id, SOURCE_ACADEMIC)
+    now = time.time()
+
+    with _get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
             SELECT * FROM extraction_jobs
-            WHERE source_key = ? AND status IN ('in_progress', 'running')
-            ORDER BY created_at DESC LIMIT 1
+            WHERE job_id = ? AND source_type = ? AND source_key = ? AND owner_user_id = ?
+            LIMIT 1
             """,
-            (source_key,),
+            (job_id, SOURCE_ACADEMIC, source_key, clean_owner),
         ).fetchone()
+        if not row:
+            conn.rollback()
+            return None, "job_not_found"
+
+        if row["status"] not in REVIEWABLE_JOB_STATUSES:
+            conn.rollback()
+            return None, "job_not_reviewable"
+
+        summary_data = json.loads(row["summary_data"] or "{}")
+        curr_approval = summary_data.get("approval_status") or APPROVAL_PENDING_REVIEW
+        if curr_approval in (APPROVAL_APPROVING, APPROVAL_APPROVED):
+            conn.rollback()
+            return None, "already_approved_or_approving"
+
+        items = json.loads(row["extraction_data"] or "[]")
+        filtered_items = [
+            it for it in items
+            if not (isinstance(it, dict) and str(it.get("temp_id") or "").strip() == clean_temp_id)
+        ]
+        if len(filtered_items) == len(items):
+            conn.rollback()
+            return None, "item_not_found"
+
+        summary_data["approval_status"] = APPROVAL_REVIEW_IN_PROGRESS
+        summary_data.pop("approval_error", None)
+
+        conn.execute(
+            """
+            UPDATE extraction_jobs
+            SET extraction_data = ?, items_count = ?, summary_data = ?, updated_at = ?
+            WHERE job_id = ? AND source_type = ? AND source_key = ? AND owner_user_id = ?
+            """,
+            (
+                json.dumps(filtered_items),
+                len(filtered_items),
+                json.dumps(summary_data),
+                now,
+                job_id,
+                SOURCE_ACADEMIC,
+                source_key,
+                clean_owner,
+            ),
+        )
+        updated_row = conn.execute(
+            "SELECT * FROM extraction_jobs WHERE job_id = ? LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        conn.commit()
+        return (_row_to_job_dict(updated_row) if updated_row else None), "removed"
+
+
+def update_academic_job_approval_state(
+    *,
+    job_id: str,
+    document_id: int,
+    owner_user_id: str,
+    summary_patch: Dict[str, Any],
+    allowed_current_approval_statuses: Optional[Tuple[str, ...]] = None,
+    current_step: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Atomically updates approval metadata inside `extraction_jobs.summary_data` for an
+    owner-scoped completed academic extraction job (`academic:{document_id}`).
+    Returns `(job_dict, outcome)` where outcome is 'updated', 'job_not_found',
+    'job_not_reviewable', or 'conflict:<current_approval_status>'.
+    """
+    if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+        raise ValueError("owner_user_id is required when updating academic approval state.")
+    clean_owner = owner_user_id.strip()
+    source_key = make_source_key(document_id, SOURCE_ACADEMIC)
+    now = time.time()
+
+    with _get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT * FROM extraction_jobs
+            WHERE job_id = ? AND source_type = ? AND source_key = ? AND owner_user_id = ?
+            LIMIT 1
+            """,
+            (job_id, SOURCE_ACADEMIC, source_key, clean_owner),
+        ).fetchone()
+        if not row:
+            conn.rollback()
+            return None, "job_not_found"
+
+        if row["status"] not in REVIEWABLE_JOB_STATUSES:
+            conn.rollback()
+            return _row_to_job_dict(row), "job_not_reviewable"
+
+        summary_data = json.loads(row["summary_data"] or "{}")
+        curr_approval = summary_data.get("approval_status") or APPROVAL_PENDING_REVIEW
+        if (
+            allowed_current_approval_statuses is not None
+            and curr_approval not in allowed_current_approval_statuses
+        ):
+            conn.rollback()
+            return _row_to_job_dict(row), f"conflict:{curr_approval}"
+
+        for k, v in summary_patch.items():
+            if v is None:
+                summary_data.pop(k, None)
+            else:
+                summary_data[k] = v
+
+        if current_step is not None:
+            conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET summary_data = ?, current_step = ?, updated_at = ?
+                WHERE job_id = ? AND source_type = ? AND source_key = ? AND owner_user_id = ?
+                """,
+                (
+                    json.dumps(summary_data),
+                    current_step,
+                    now,
+                    job_id,
+                    SOURCE_ACADEMIC,
+                    source_key,
+                    clean_owner,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET summary_data = ?, updated_at = ?
+                WHERE job_id = ? AND source_type = ? AND source_key = ? AND owner_user_id = ?
+                """,
+                (
+                    json.dumps(summary_data),
+                    now,
+                    job_id,
+                    SOURCE_ACADEMIC,
+                    source_key,
+                    clean_owner,
+                ),
+            )
+
+        updated_row = conn.execute(
+            "SELECT * FROM extraction_jobs WHERE job_id = ? LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        conn.commit()
+        return (_row_to_job_dict(updated_row) if updated_row else None), "updated"
+
+
+def get_running_job_for_source(
+    document_id: int,
+    source_type: str = SOURCE_INDUSTRY,
+    *,
+    owner_user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Checks persistent SQLite jobs for an active extraction matching `(source_type, document_id)`."""
+    norm_source = normalize_source_type(source_type)
+    source_key = make_source_key(document_id, norm_source)
+
+    clauses = ["source_key = ?", "status IN ('in_progress', 'running')"]
+    params: List[Any] = [source_key]
+
+    if norm_source == SOURCE_ACADEMIC:
+        clean_owner = owner_user_id.strip() if isinstance(owner_user_id, str) else ""
+        if not clean_owner:
+            raise ValueError("owner_user_id is required when checking running academic extraction jobs.")
+        clauses.append("owner_user_id = ?")
+        params.append(clean_owner)
+    elif owner_user_id is not None:
+        if not isinstance(owner_user_id, str) or not owner_user_id.strip():
+            return None
+        clauses.append("owner_user_id = ?")
+        params.append(owner_user_id.strip())
+
+    sql = f"SELECT * FROM extraction_jobs WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT 1"
+    with _get_connection() as conn:
+        row = conn.execute(sql, tuple(params)).fetchone()
         if not row:
             return None
         return _row_to_job_dict(row)

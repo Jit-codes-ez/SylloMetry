@@ -320,7 +320,7 @@ export async function uploadAcademicDocument(file, { onProgress, signal } = {}) 
   });
 }
 
-export async function listAcademicDocuments({ limit = 5, offset = 0 } = {}) {
+export async function listAcademicDocuments({ limit = 5, offset = 0 } = {}, options = {}) {
   const params = new URLSearchParams();
   if (limit !== null && limit !== undefined) {
     params.append("limit", String(limit));
@@ -330,15 +330,74 @@ export async function listAcademicDocuments({ limit = 5, offset = 0 } = {}) {
   }
   const qs = params.toString();
   const path = qs ? `/api/academic/documents?${qs}` : "/api/academic/documents";
-  return apiClient.get(path);
+  return apiClient.get(path, options);
 }
 
-export async function getAcademicDocument(documentId) {
-  return apiClient.get(`/api/academic/documents/${encodeURIComponent(documentId)}`);
+export async function getAcademicDocument(documentId, options = {}) {
+  return apiClient.get(`/api/academic/documents/${encodeURIComponent(documentId)}`, options);
 }
 
-export async function deleteAcademicDocument(documentId) {
-  return apiClient.delete(`/api/academic/documents/${encodeURIComponent(documentId)}`);
+export async function deleteAcademicDocument(documentId, options = {}) {
+  return apiClient.delete(`/api/academic/documents/${encodeURIComponent(documentId)}`, options);
+}
+
+export async function startAcademicAnalysis(documentId, options = {}) {
+  return apiClient.post(
+    `/api/academic/documents/${encodeURIComponent(documentId)}/analyze`,
+    undefined,
+    options
+  );
+}
+
+export async function getAcademicAnalysisStatus(documentId, options = {}) {
+  return apiClient.get(
+    `/api/academic/documents/${encodeURIComponent(documentId)}/analysis-status`,
+    options
+  );
+}
+
+export async function cancelAcademicAnalysis(jobId, options = {}) {
+  return apiClient.post(
+    `/api/academic/analysis-jobs/${encodeURIComponent(jobId)}/cancel`,
+    undefined,
+    options
+  );
+}
+
+export async function getAcademicReview(documentId, options = {}) {
+  return apiClient.get(
+    `/api/academic/documents/${encodeURIComponent(documentId)}/review`,
+    options
+  );
+}
+
+export async function removeAcademicReviewItem(documentId, tempId, options = {}) {
+  return apiClient.delete(
+    `/api/academic/documents/${encodeURIComponent(documentId)}/review/items/${encodeURIComponent(tempId)}`,
+    options
+  );
+}
+
+export async function approveAcademicSkills(documentId, options = {}) {
+  return apiClient.post(
+    `/api/academic/documents/${encodeURIComponent(documentId)}/approve`,
+    undefined,
+    options
+  );
+}
+
+export async function getAcademicEvidence(documentId, { limit, offset = 0 } = {}, options = {}) {
+  const params = new URLSearchParams();
+  if (limit !== null && limit !== undefined) {
+    params.append("limit", String(limit));
+  }
+  if (offset > 0) {
+    params.append("offset", String(offset));
+  }
+  const qs = params.toString();
+  const basePath = `/api/academic/documents/${encodeURIComponent(documentId)}/evidence`;
+  const path = qs ? `${basePath}?${qs}` : basePath;
+  return apiClient.get(path, options);
 }
 
 export default apiClient;

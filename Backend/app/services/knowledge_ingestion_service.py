@@ -22,6 +22,10 @@ logger = logging.getLogger("app.services.knowledge_ingestion")
 
 _METADATA_PAGE_SIZE = 1000
 
+
+class IngestionCancelledError(Exception):
+    """Raised when an active background ingestion is cancelled between pipeline stages."""
+
 # Process-local lock registry per (target_table, source_type, document_id).
 # Prevents redundant concurrent ingestion within one worker; cross-worker atomicity
 # is enforced by pg_advisory_xact_lock inside the PostgreSQL replacement RPCs.
@@ -64,7 +68,6 @@ def _is_timeout_error(exc: Exception) -> bool:
         return True
     msg = str(exc).lower()
     return "timed out" in msg or "timeout" in msg or "statement timeout" in msg
-
 
 class KnowledgeIngestionService:
     """
@@ -180,13 +183,18 @@ class KnowledgeIngestionService:
         metadata_filters: Dict[str, Any],
         record_mapper: Callable[[KnowledgeChunkDraft, Any], Dict[str, Any]],
         rpc_fn: Callable[[Any, List[Dict[str, Any]]], Any],
+        preloaded_pages: Optional[List[Dict[str, Any]]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> IngestionResult:
         lock = _get_source_lock(target_table, source_type, source_id)
         with lock:
+            if cancel_check and cancel_check():
+                raise IngestionCancelledError(f"Ingestion cancelled before start for {source_type}:{source_id}.")
+
             admin_client = self._get_admin_client()
 
             # 1. Source verification + PDF extraction (existing source-specific services)
-            pages = extract_fn(admin_client)
+            pages = preloaded_pages if preloaded_pages is not None else extract_fn(admin_client)
             if not pages:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -249,6 +257,9 @@ class KnowledgeIngestionService:
                 )
 
             # 4. Generate 384-dim embeddings via local ONNX Runtime (D3.3)
+            if cancel_check and cancel_check():
+                raise IngestionCancelledError(f"Ingestion cancelled before embedding for {source_type}:{source_id}.")
+
             try:
                 embeddings = embed_chunks(drafts)
             except EmbeddingServiceError as exc:
@@ -303,6 +314,9 @@ class KnowledgeIngestionService:
                 ) from exc
 
             # 6. Persist atomically via PostgreSQL transactional replacement RPC
+            if cancel_check and cancel_check():
+                raise IngestionCancelledError(f"Ingestion cancelled before database replacement for {source_type}:{source_id}.")
+
             try:
                 rpc_res = rpc_fn(admin_client, records)
                 inserted_count = self._parse_rpc_inserted_count(
@@ -453,10 +467,19 @@ class KnowledgeIngestionService:
         user_id: str,
         *,
         force: bool = False,
+        preloaded_pages: Optional[List[Dict[str, Any]]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> IngestionResult:
         """Ingests an authenticated user's academic syllabus into `public.academic_chunks`."""
         valid_id = self._validate_positive_id(document_id, "document_id")
         owner_id = self.academic_service._validate_user_uuid(user_id)
+
+        if cancel_check and cancel_check():
+            raise IngestionCancelledError(f"Ingestion cancelled before ownership check for academic:{valid_id}.")
+
+        # Always verify document ownership before chunking/embedding, even when preloaded_pages is supplied.
+        if preloaded_pages is not None:
+            self.academic_service.get_academic_document(document_id=valid_id, user_id=owner_id)
 
         def _extract_academic(_admin_client: Any) -> List[Dict[str, Any]]:
             return self.academic_service.extract_academic_document_pages(
@@ -470,6 +493,8 @@ class KnowledgeIngestionService:
             target_table="academic_chunks",
             force=force,
             extract_fn=_extract_academic,
+            preloaded_pages=preloaded_pages,
+            cancel_check=cancel_check,
             chunk_kwargs={"academic_document_id": valid_id, "user_id": owner_id},
             metadata_filters={"academic_document_id": valid_id, "user_id": owner_id},
             record_mapper=to_academic_chunks_record,

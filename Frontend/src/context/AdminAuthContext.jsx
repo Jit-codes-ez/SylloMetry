@@ -7,10 +7,11 @@ import React, {
   useMemo,
 } from "react";
 import {
+  ADMIN_AUTH_ERROR_EVENT,
   ADMIN_TOKEN_KEY,
   ADMIN_REFRESH_TOKEN_KEY,
   ADMIN_USER_KEY,
-  getCurrentAdmin,
+  fetchCurrentAdminStatus,
   logoutAdminApi,
 } from "@/lib/adminAuth";
 
@@ -21,7 +22,15 @@ const AdminAuthContext = createContext({
   isAuthenticated: false,
   loginAdmin: () => {},
   logoutAdmin: async () => {},
+  clearLocalAdminSession: () => {},
 });
+
+function clearAdminAuthStorage() {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  localStorage.removeItem(ADMIN_TOKEN_KEY);
+  localStorage.removeItem(ADMIN_REFRESH_TOKEN_KEY);
+  localStorage.removeItem(ADMIN_USER_KEY);
+}
 
 /**
  * Dedicated Admin Auth Provider managing administrator state.
@@ -40,14 +49,30 @@ export function AdminAuthProvider({ children }) {
       try {
         const parsed = JSON.parse(raw);
         if (parsed && parsed.email) return parsed;
-      } catch {}
+      } catch {
+        localStorage.removeItem(ADMIN_USER_KEY);
+      }
     }
     return null;
   });
 
   const [loading, setLoading] = useState(true);
 
-  // Rehydrate and verify admin profile against backend
+  const clearLocalAdminSession = useCallback(({ failedToken = null } = {}) => {
+    if (failedToken && typeof window !== "undefined") {
+      const currentStoredToken = localStorage.getItem(ADMIN_TOKEN_KEY);
+      if (currentStoredToken && currentStoredToken !== failedToken) {
+        return false;
+      }
+    }
+    clearAdminAuthStorage();
+    setAdmin(null);
+    setToken(null);
+    setLoading(false);
+    return true;
+  }, []);
+
+  // Rehydrate and verify admin profile against backend independent JWT
   useEffect(() => {
     let isMounted = true;
 
@@ -59,25 +84,24 @@ export function AdminAuthProvider({ children }) {
       }
 
       try {
-        const verifiedAdmin = await getCurrentAdmin(storedToken);
-        if (isMounted) {
-          if (verifiedAdmin && verifiedAdmin.email) {
-            setAdmin(verifiedAdmin);
-            setToken(storedToken);
-            localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(verifiedAdmin));
-          } else {
-            // Token is invalid or expired
-            setAdmin(null);
-            setToken(null);
-            localStorage.removeItem(ADMIN_TOKEN_KEY);
-            localStorage.removeItem(ADMIN_REFRESH_TOKEN_KEY);
-            localStorage.removeItem(ADMIN_USER_KEY);
-          }
+        const result = await fetchCurrentAdminStatus(storedToken);
+        if (!isMounted) return;
+
+        if (result.status === "ok" && result.admin && result.admin.email) {
+          setAdmin(result.admin);
+          setToken(storedToken);
+          localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(result.admin));
+        } else if (result.status === "unauthorized" || result.status === "forbidden") {
+          // Confirmed invalid/expired/forbidden admin token -> clear ONLY admin storage
+          clearLocalAdminSession({ failedToken: storedToken });
+        } else {
+          // Transient 503/5xx/network failure -> preserve existing local admin session
+          setToken(storedToken);
         }
       } catch {
+        // Unexpected client/network failure -> preserve existing local admin session
         if (isMounted) {
-          setAdmin(null);
-          setToken(null);
+          setToken(storedToken);
         }
       } finally {
         if (isMounted) {
@@ -91,12 +115,29 @@ export function AdminAuthProvider({ children }) {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [clearLocalAdminSession]);
 
-  const loginAdmin = useCallback((accessToken, adminData, refreshToken) => {
+  // Clear ONLY admin session when mid-session admin requests receive 401 or 403
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+
+    const handleAdminAuthError = (event) => {
+      const failedToken = event?.detail?.failedToken || null;
+      clearLocalAdminSession({ failedToken });
+    };
+
+    window.addEventListener(ADMIN_AUTH_ERROR_EVENT, handleAdminAuthError);
+    return () => {
+      window.removeEventListener(ADMIN_AUTH_ERROR_EVENT, handleAdminAuthError);
+    };
+  }, [clearLocalAdminSession]);
+
+  const loginAdmin = useCallback((accessToken, adminData, refreshToken = null) => {
     localStorage.setItem(ADMIN_TOKEN_KEY, accessToken);
     if (refreshToken) {
       localStorage.setItem(ADMIN_REFRESH_TOKEN_KEY, refreshToken);
+    } else {
+      localStorage.removeItem(ADMIN_REFRESH_TOKEN_KEY);
     }
     if (adminData) {
       localStorage.setItem(ADMIN_USER_KEY, JSON.stringify(adminData));
@@ -112,11 +153,9 @@ export function AdminAuthProvider({ children }) {
     try {
       await logoutAdminApi();
     } finally {
+      clearAdminAuthStorage();
       setToken(null);
       setAdmin(null);
-      localStorage.removeItem(ADMIN_TOKEN_KEY);
-      localStorage.removeItem(ADMIN_REFRESH_TOKEN_KEY);
-      localStorage.removeItem(ADMIN_USER_KEY);
       setLoading(false);
     }
   }, []);
@@ -129,8 +168,9 @@ export function AdminAuthProvider({ children }) {
       isAuthenticated: Boolean(token && admin && admin.email),
       loginAdmin,
       logoutAdmin,
+      clearLocalAdminSession,
     }),
-    [admin, token, loading, loginAdmin, logoutAdmin]
+    [admin, token, loading, loginAdmin, logoutAdmin, clearLocalAdminSession]
   );
 
   return (

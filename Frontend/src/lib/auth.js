@@ -249,31 +249,67 @@ export async function verifyLoginOtp(email, token) {
 }
 
 /**
- * 10. Fetch current user from Supabase JWT.
+ * 10. Fetch current user profile & exact verification status from Supabase JWT.
+ * Distinguishes confirmed invalid auth (401) from temporary backend/network errors (503/network).
  * GET /api/auth/me
  */
-export async function getCurrentUser(token) {
+export async function fetchCurrentUserStatus(token) {
   // Never invoke regular-user verification endpoint when operating within the admin panel
   if (typeof window !== "undefined" && window.location.pathname.startsWith("/admin")) {
-    return null;
+    return { status: "skipped", user: null };
   }
 
-  const accessToken = token || localStorage.getItem('supabase_token');
-  if (!accessToken) return null;
+  const accessToken =
+    token ||
+    (typeof localStorage !== "undefined" && !localStorage.getItem("supabase_auth_session")
+      ? localStorage.getItem("supabase_token")
+      : null);
 
-  const response = await fetch(`${API_BASE}/api/auth/me`, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    return null;
+  if (!accessToken) {
+    return { status: "missing_token", user: null };
   }
 
-  return data.user;
+  try {
+    const response = await fetch(`${API_BASE}/api/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (response.ok && data?.user) {
+      return { status: "ok", httpStatus: response.status, user: data.user };
+    }
+
+    if (response.status === 401) {
+      return {
+        status: "unauthorized",
+        httpStatus: 401,
+        user: null,
+        detail: data?.detail || data?.message || null,
+      };
+    }
+
+    return {
+      status: "transient_error",
+      httpStatus: response.status,
+      user: null,
+      detail: data?.detail || data?.message || null,
+    };
+  } catch (err) {
+    return {
+      status: "transient_error",
+      httpStatus: 0,
+      user: null,
+      error: err,
+    };
+  }
+}
+
+export async function getCurrentUser(token) {
+  const result = await fetchCurrentUserStatus(token);
+  return result.status === "ok" ? result.user : null;
 }
 
 /**

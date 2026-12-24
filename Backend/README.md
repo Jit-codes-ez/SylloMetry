@@ -382,3 +382,12 @@ uvicorn app.main:app --reload --port 8000
 - ReDoc Documentation: `http://localhost:8000/redoc`
 - Health Check: `http://localhost:8000/health`
 
+---
+
+## 5. Deployment & Staging Storage Notes
+
+- Extraction job staging and review state are stored in local SQLite (`Backend/data/review_staging.db`) using WAL mode and worker-scoped heartbeat leases (`lease_expires_at`, `worker_id`).
+- Processes sharing that local filesystem (for example, local threads or OS worker processes sharing the same mounted `Backend/data/` volume) can inspect and reconcile expired job leases safely.
+- **Limitation:** SQLite staging requires a shared filesystem across every process that needs to access the same extraction jobs. Separate Render instances (or horizontally scaled containers) with independent local or ephemeral filesystems cannot share extraction job state, concurrency counts, cancellation, or unapproved review results.
+
+

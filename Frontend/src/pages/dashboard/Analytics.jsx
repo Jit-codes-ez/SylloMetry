@@ -567,7 +567,7 @@ function CareerSimulationLab() {
 }
 
 export default function Analytics({ isLoading = false }) {
-  const { user, signOut } = useAuth();
+  const { user, clearLocalSession, signOut } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -590,15 +590,25 @@ export default function Analytics({ isLoading = false }) {
       setVerifiedDocument(null);
       setVerifiedEvidenceCount(0);
 
-      const handleExpiredSession = async () => {
+      const handleExpiredSession = async (authErr = null) => {
+        if (authErr?.isAuthTerminal === false) {
+          return false;
+        }
+        let didClear = true;
         try {
-          await signOut();
+          if (typeof clearLocalSession === "function") {
+            didClear = await clearLocalSession({ failedToken: authErr?.failedToken || null });
+          } else {
+            await signOut();
+          }
         } catch {
-          // Ignore signOut cleanup errors
+          // Ignore local cleanup errors
         }
-        if (isCurrent) {
+        if (isCurrent && didClear) {
           navigate("/signin", { replace: true });
+          return true;
         }
+        return false;
       };
 
       const redirectUnready = () => {
@@ -700,9 +710,9 @@ export default function Analytics({ isLoading = false }) {
         redirectUnready();
       } catch (err) {
         if (!isCurrent || err?.name === "AbortError" || err?.isAborted) return;
-        if (err?.status === 401) {
-          await handleExpiredSession();
-          return;
+        if (err?.status === 401 && err?.isAuthTerminal !== false) {
+          const redirected = await handleExpiredSession(err);
+          if (redirected) return;
         }
         if (err?.status === 400 || err?.status === 404) {
           redirectUnready();
@@ -721,7 +731,7 @@ export default function Analytics({ isLoading = false }) {
       isCurrent = false;
       controller.abort();
     };
-  }, [requestedDocumentId, navigate, signOut]);
+  }, [requestedDocumentId, navigate, clearLocalSession, signOut]);
 
   const curriculumDocName =
     verifiedDocument?.document_name ||

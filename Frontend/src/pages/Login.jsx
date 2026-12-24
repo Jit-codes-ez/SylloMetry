@@ -166,9 +166,6 @@ export default function Login() {
 
       if (res?.session?.access_token) {
         await login(res.session.access_token, res.user, res.session.refresh_token);
-        if (res.session.refresh_token) {
-          localStorage.setItem("supabase_refresh_token", res.session.refresh_token);
-        }
       }
 
       const from = location.state?.from?.pathname || "/dashboard";
@@ -287,14 +284,14 @@ export default function Login() {
                                   setShowOtpInput(false);
                                 }, 1000);
                               } catch (err) {
-                                throw new Error(err.message || "Invalid verification code.");
+                                throw new Error(err.message || "Invalid verification code.", { cause: err });
                               }
                             }}
                             onResend={async () => {
                               try {
                                 await sendLoginOtp(formData.email);
                               } catch (err) {
-                                throw new Error(err.message || "Failed to resend code.");
+                                throw new Error(err.message || "Failed to resend code.", { cause: err });
                               }
                             }}
                           />

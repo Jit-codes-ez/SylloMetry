@@ -407,7 +407,7 @@ export const FileListItem = ({
             ) : isProcessing ? (
               <div className="flex items-center gap-1.5 text-[#850E35] font-semibold">
                 <Loader2 className="h-4 w-4 animate-spin text-[#850E35]" />
-                <span>Processing PDF...</span>
+                <span>Uploading PDF...</span>
               </div>
             ) : (
               <div className="flex items-center gap-1.5 text-[#850E35] font-semibold">

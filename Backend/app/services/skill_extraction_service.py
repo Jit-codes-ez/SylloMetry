@@ -1,8 +1,10 @@
+from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -43,20 +45,31 @@ from app.services.pdf_extraction_service import extract_pages
 from app.services.review_session_store import (
     ACTIVE_JOB_STATUSES,
     APPROVAL_PENDING_REVIEW,
+    JOB_HEARTBEAT_INTERVAL_SECONDS,
+    JOB_LEASE_TTL_SECONDS,
     SOURCE_ACADEMIC,
     SOURCE_INDUSTRY,
     SOURCE_JOB_DESCRIPTION,
     cancel_active_extraction_job,
+    get_active_job_ids,
     get_extraction_job,
     get_latest_job_for_document,
     get_running_job_for_source,
+    get_worker_instance_id,
     make_source_key,
+    merge_extraction_job_summary,
     normalize_source_type,
     remove_staged_academic_item,
+    renew_active_job_leases,
     save_extraction_job,
     update_academic_job_approval_state,
     update_job_progress as store_update_job_progress,
 )
+
+
+def _utc_now_iso() -> str:
+    """Returns the current UTC timestamp formatted as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
 
 logger = logging.getLogger("app.services.skill_extraction")
 
@@ -427,6 +440,249 @@ def resolve_academic_stage_label(status: Optional[str], current_step: Optional[s
 _jobs_lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
 _job_cancel_events: Dict[str, threading.Event] = {}
+_heartbeat_thread: Optional[threading.Thread] = None
+_heartbeat_thread_stop_event: Optional[threading.Event] = None
+_heartbeat_retired_threads: List[threading.Thread] = []
+_heartbeat_cond = threading.Condition()
+_heartbeat_wake_seq = 0
+_heartbeat_health_lock = threading.Lock()
+_heartbeat_health: Dict[str, Any] = {
+    "consecutive_failures": 0,
+    "last_error": None,
+    "last_success_at": None,
+    "shutdown_timed_out": False,
+}
+HEARTBEAT_RETRY_ATTEMPTS = 3
+HEARTBEAT_RETRY_DELAY_SECONDS = 0.2
+
+
+def get_heartbeat_health() -> Dict[str, Any]:
+    """Returns a thread-safe snapshot of worker heartbeat lease-renewal and thread health."""
+    with _jobs_lock:
+        active_thread = _heartbeat_thread
+        active_stop = _heartbeat_thread_stop_event
+        alive_retired = [t for t in _heartbeat_retired_threads if t.is_alive()]
+        running = bool(
+            active_thread is not None
+            and active_thread.is_alive()
+            and active_stop is not None
+            and not active_stop.is_set()
+        )
+        lingering_count = len(alive_retired) + (
+            1
+            if active_thread is not None
+            and active_thread.is_alive()
+            and active_stop is not None
+            and active_stop.is_set()
+            else 0
+        )
+    with _heartbeat_health_lock:
+        snapshot = dict(_heartbeat_health)
+    snapshot["running"] = running
+    snapshot["lingering_threads_alive"] = lingering_count
+    return snapshot
+
+
+def _renew_leases_with_retry(
+    active_ids: List[str],
+    *,
+    worker_id: str,
+    stop_event: Optional[threading.Event] = None,
+    max_attempts: int = HEARTBEAT_RETRY_ATTEMPTS,
+    retry_delay: float = HEARTBEAT_RETRY_DELAY_SECONDS,
+) -> bool:
+    """
+    Renews leases for active jobs with bounded retry on transient `sqlite3.OperationalError`.
+    Exits cleanly without counting a failure if `stop_event` signals shutdown; escalates
+    persistent non-shutdown failures cleanly.
+    """
+    effective_stop = stop_event
+    attempts = max(1, int(max_attempts))
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        if effective_stop is not None and effective_stop.is_set():
+            return False
+        try:
+            renew_active_job_leases(
+                active_ids,
+                worker_id=worker_id,
+                lease_ttl_seconds=JOB_LEASE_TTL_SECONDS,
+            )
+            with _heartbeat_health_lock:
+                _heartbeat_health["consecutive_failures"] = 0
+                _heartbeat_health["last_error"] = None
+                _heartbeat_health["last_success_at"] = time.time()
+            return True
+        except sqlite3.OperationalError as op_err:
+            last_exc = op_err
+            if effective_stop is not None and effective_stop.is_set():
+                logger.info("Aborted heartbeat lease renewal on shutdown after SQLite error: %s", op_err)
+                return False
+            if attempt < attempts:
+                logger.warning(
+                    "Transient SQLite error renewing active job lease(s) (attempt %d/%d): %s",
+                    attempt,
+                    attempts,
+                    op_err,
+                )
+                if retry_delay > 0:
+                    if effective_stop is not None:
+                        if effective_stop.wait(timeout=retry_delay):
+                            logger.info("Aborted heartbeat lease renewal retry due to shutdown.")
+                            return False
+                    else:
+                        time.sleep(retry_delay)
+                continue
+            break
+        except Exception as exc:
+            last_exc = exc
+            if effective_stop is not None and effective_stop.is_set():
+                logger.info("Aborted heartbeat lease renewal on shutdown after error: %s", exc)
+                return False
+            break
+
+    if effective_stop is not None and effective_stop.is_set():
+        logger.info("Skipped failure escalation for heartbeat lease renewal during shutdown.")
+        return False
+
+    with _heartbeat_health_lock:
+        _heartbeat_health["consecutive_failures"] = int(_heartbeat_health.get("consecutive_failures", 0)) + 1
+        _heartbeat_health["last_error"] = str(last_exc) if last_exc else "Unknown heartbeat error"
+        fail_streak = _heartbeat_health["consecutive_failures"]
+
+    logger.error(
+        "Heartbeat lease renewal failed after %d attempt(s) (%d consecutive failure(s)); "
+        "active job lease(s) %s may expire if persistence remains unavailable: %s",
+        attempts,
+        fail_streak,
+        active_ids,
+        last_exc,
+    )
+    return False
+
+
+def _heartbeat_worker_loop(stop_event: threading.Event) -> None:
+    """
+    Background daemon loop renewing SQLite leases for all active in-process jobs
+    using a dedicated per-thread `stop_event` that is never cleared or shared across restarts.
+    """
+    with _heartbeat_cond:
+        last_seq = _heartbeat_wake_seq
+
+    while not stop_event.is_set():
+        with _jobs_lock:
+            active_ids = [
+                jid for jid, job in _jobs.items()
+                if job.get("status") in ACTIVE_JOB_STATUSES
+            ]
+        if active_ids:
+            _renew_leases_with_retry(
+                active_ids,
+                worker_id=get_worker_instance_id(),
+                stop_event=stop_event,
+            )
+
+        with _heartbeat_cond:
+            if stop_event.is_set():
+                break
+            if _heartbeat_wake_seq == last_seq:
+                _heartbeat_cond.wait(timeout=max(0.05, float(JOB_HEARTBEAT_INTERVAL_SECONDS)))
+            last_seq = _heartbeat_wake_seq
+
+
+def _ensure_heartbeat_thread_locked() -> None:
+    """Starts a single active heartbeat thread with its own stop event (caller holds `_jobs_lock`)."""
+    global _heartbeat_thread, _heartbeat_thread_stop_event, _heartbeat_retired_threads, _heartbeat_wake_seq
+    _heartbeat_retired_threads = [t for t in _heartbeat_retired_threads if t.is_alive()]
+
+    # If an existing active thread is still running and has NOT been signalled to stop, reuse it
+    if (
+        _heartbeat_thread is not None
+        and _heartbeat_thread.is_alive()
+        and _heartbeat_thread_stop_event is not None
+        and not _heartbeat_thread_stop_event.is_set()
+    ):
+        with _heartbeat_cond:
+            _heartbeat_wake_seq += 1
+            _heartbeat_cond.notify_all()
+        return
+
+    # Retire any timed-out / stopped previous thread without ever clearing its stop event
+    if _heartbeat_thread is not None and _heartbeat_thread.is_alive():
+        _heartbeat_retired_threads.append(_heartbeat_thread)
+
+    new_stop_event = threading.Event()
+    new_thread = threading.Thread(
+        target=_heartbeat_worker_loop,
+        args=(new_stop_event,),
+        name="syllometry-job-lease-heartbeat",
+        daemon=True,
+    )
+    _heartbeat_thread_stop_event = new_stop_event
+    _heartbeat_thread = new_thread
+    with _heartbeat_health_lock:
+        _heartbeat_health["consecutive_failures"] = 0
+        _heartbeat_health["last_error"] = None
+        _heartbeat_health["shutdown_timed_out"] = False
+    new_thread.start()
+
+    with _heartbeat_cond:
+        _heartbeat_wake_seq += 1
+        _heartbeat_cond.notify_all()
+
+
+def stop_heartbeat_thread(timeout: float = 5.0) -> bool:
+    """
+    Signals the active heartbeat thread's dedicated stop event and joins up to `timeout` seconds.
+    Preserves accurate lingering/timeout state if a blocked thread does not finish within `timeout`.
+    """
+    global _heartbeat_thread, _heartbeat_thread_stop_event, _heartbeat_retired_threads, _heartbeat_wake_seq
+    wait_timeout = max(0.01, float(timeout))
+    with _jobs_lock:
+        thread = _heartbeat_thread
+        stop_event = _heartbeat_thread_stop_event
+        if stop_event is not None:
+            stop_event.set()
+        retired_snapshot = [t for t in _heartbeat_retired_threads if t.is_alive()]
+
+    with _heartbeat_cond:
+        _heartbeat_wake_seq += 1
+        _heartbeat_cond.notify_all()
+
+    deadline = time.monotonic() + wait_timeout
+    stopped = True
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=max(0.01, deadline - time.monotonic()))
+        if thread.is_alive():
+            stopped = False
+
+    for ret_t in retired_snapshot:
+        rem = deadline - time.monotonic()
+        if rem > 0 and ret_t.is_alive():
+            ret_t.join(timeout=rem)
+        if ret_t.is_alive():
+            stopped = False
+
+    with _jobs_lock:
+        _heartbeat_retired_threads = [t for t in _heartbeat_retired_threads if t.is_alive()]
+        if thread is not None and not thread.is_alive() and _heartbeat_thread is thread:
+            _heartbeat_thread = None
+            _heartbeat_thread_stop_event = None
+        elif thread is None:
+            _heartbeat_thread_stop_event = None
+
+    with _heartbeat_health_lock:
+        if not stopped:
+            _heartbeat_health["shutdown_timed_out"] = True
+            _heartbeat_health["last_error"] = (
+                f"Heartbeat thread shutdown timed out after {wait_timeout}s; lingering thread still exiting."
+            )
+        else:
+            _heartbeat_health["shutdown_timed_out"] = False
+            if _heartbeat_health.get("last_error") and "timed out" in str(_heartbeat_health["last_error"]):
+                _heartbeat_health["last_error"] = None
+
+    return stopped
 
 
 class ExtractionCancelledError(Exception):
@@ -493,7 +749,16 @@ def _build_job_record_from_db(db_job: Dict[str, Any]) -> Dict[str, Any]:
     """Reconstructs a `JobStatusResponse`-compatible job dict from a SQLite row."""
     job_source_type = db_job.get("source_type") or SOURCE_INDUSTRY
     summary_data = db_job.get("summary_data") or {}
-    summary = ExtractionSummary(**summary_data) if "pages_total" in summary_data else None
+    has_full_summary = (
+        isinstance(summary_data.get("pages_total"), int)
+        and isinstance(summary_data.get("windows_processed"), int)
+        and isinstance(summary_data.get("items_returned_by_llm"), int)
+    )
+    summary = (
+        ExtractionSummary(**{k: v for k, v in summary_data.items() if k in ExtractionSummary.model_fields})
+        if has_full_summary
+        else None
+    )
 
     selected_model = summary_data.get("selected_model") or "Gemini 3.5 Flash-Lite"
     model_key = summary_data.get("model_key") or "gemini-3.5-flash-lite"
@@ -543,10 +808,10 @@ def _cleanup_cancel_event(job_id: str) -> None:
 
 def _wait_or_cancelled(job_id: str, seconds: float) -> bool:
     """
-    Waits up to `seconds` unless `job_id` is cancelled via its in-memory Event or SQLite.
-    Returns True if the wait was interrupted by cancellation, False if the delay elapsed.
+    Waits up to `seconds` unless `job_id` is cancelled or halted externally (e.g., reconciled
+    to `failed` in SQLite). Returns True if interrupted, False if the delay elapsed.
     """
-    if _is_job_cancelled(job_id):
+    if _get_job_halt_reason(job_id) is not None:
         return True
     if seconds <= 0:
         return False
@@ -555,7 +820,7 @@ def _wait_or_cancelled(job_id: str, seconds: float) -> bool:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return _is_job_cancelled(job_id)
+            return _get_job_halt_reason(job_id) is not None
 
         with _jobs_lock:
             evt = _job_cancel_events.get(job_id)
@@ -567,7 +832,7 @@ def _wait_or_cancelled(job_id: str, seconds: float) -> bool:
         else:
             time.sleep(slice_timeout)
 
-        if _is_job_cancelled(job_id):
+        if _get_job_halt_reason(job_id) is not None:
             return True
 
 
@@ -643,20 +908,26 @@ def is_job_running_for_document(
         raise ValueError("owner_user_id is required when checking running academic extraction jobs.")
 
     with _jobs_lock:
-        for job in _jobs.values():
-            if (
-                job.get("source_type", SOURCE_INDUSTRY) == norm_source
-                and job.get("document_id") == document_id
-                and job.get("status") in ("in_progress", "running")
-            ):
-                if norm_source == SOURCE_ACADEMIC and job.get("owner_user_id") != clean_owner:
-                    continue
-                return True
+        active_local_ids: List[str] = []
+        matched_local = False
+        for jid, job in _jobs.items():
+            if job.get("status") in ("in_progress", "running"):
+                active_local_ids.append(jid)
+                if (
+                    job.get("source_type", SOURCE_INDUSTRY) == norm_source
+                    and job.get("document_id") == document_id
+                ):
+                    if norm_source == SOURCE_ACADEMIC and job.get("owner_user_id") != clean_owner:
+                        continue
+                    matched_local = True
+        if matched_local:
+            return True
 
     active_db_job = get_running_job_for_source(
         document_id,
         source_type=norm_source,
         owner_user_id=clean_owner,
+        exclude_job_ids=active_local_ids,
     )
     return bool(active_db_job)
 
@@ -737,6 +1008,34 @@ def update_academic_approval_state_synced(
         return None, outcome
 
 
+def _merge_job_summary_preserved(
+    existing_summary: Optional[Dict[str, Any]],
+    incoming_summary: Optional[Dict[str, Any]],
+    *,
+    completed_at: Optional[str] = None,
+    preserve_null_completion: bool = False,
+) -> Dict[str, Any]:
+    """
+    Merges incoming summary fields onto existing summary telemetry while preserving
+    immutable start timestamps, start concurrency, and previously persisted stage timings.
+    """
+    merged = dict(existing_summary) if isinstance(existing_summary, dict) else {}
+    if isinstance(incoming_summary, dict):
+        for k, v in incoming_summary.items():
+            if k == "extraction_started_at" and merged.get("extraction_started_at"):
+                continue
+            if k == "concurrent_jobs_at_start" and merged.get("concurrent_jobs_at_start") is not None:
+                continue
+            if k == "extraction_completed_at":
+                continue
+            merged[k] = v
+    if completed_at is not None:
+        merged["extraction_completed_at"] = completed_at
+    elif preserve_null_completion:
+        merged["extraction_completed_at"] = None
+    return merged
+
+
 def create_job_record(
     job_id: str,
     document_id: int,
@@ -748,6 +1047,7 @@ def create_job_record(
     source_type: str = SOURCE_INDUSTRY,
     owner_user_id: Optional[str] = None,
     initial_step: str = "Initializing extraction...",
+    initial_summary_data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Atomically initializes and registers a new source- and owner-isolated extraction job
@@ -760,32 +1060,79 @@ def create_job_record(
 
     source_key = make_source_key(document_id, norm_source)
     extraction_method = get_extraction_method_for_model(model_id, PROMPT_VERSION)
-    record = {
-        "job_id": job_id,
-        "status": "in_progress",
-        "document_id": document_id,
-        "source_type": norm_source,
-        "source_key": source_key,
-        "owner_user_id": clean_owner,
-        "dry_run": dry_run,
-        "model_key": model_key,
-        "model_id": model_id,
-        "selected_model": selected_model,
-        "extraction_method": extraction_method,
-        "admin_email": admin_email,
-        "progress": {
-            "windows_done": 0,
-            "total_windows": 0,
-            "current_step": initial_step,
-        },
-        "summary": None,
-        "session_id": None,
-        "error": None,
-        "error_category": None,
-        "extracted_skills": [],
-        "created_at": time.time(),
-    }
+    job_created_iso = _utc_now_iso()
+    lease_now = time.time()
+
     with _jobs_lock:
+        mem_active_ids = {
+            jid
+            for jid, j in _jobs.items()
+            if jid != job_id and j.get("status") in ACTIVE_JOB_STATUSES
+        }
+        try:
+            db_active_ids = get_active_job_ids(exclude_job_ids=list(mem_active_ids))
+            concurrent_jobs_at_start: Optional[int] = len(
+                (db_active_ids | mem_active_ids) - {job_id}
+            )
+        except Exception as conc_err:
+            logger.warning("Unable to determine concurrent active job count for %s: %s", job_id, conc_err)
+            concurrent_jobs_at_start = None
+
+        base_summary: Dict[str, Any] = {
+            "source_type": norm_source,
+            "model_key": model_key,
+            "model_id": model_id,
+            "selected_model": selected_model,
+            "extraction_method": extraction_method,
+            "job_created_at": job_created_iso,
+            "extraction_started_at": None,
+            "extraction_completed_at": None,
+            "concurrent_jobs_at_start": concurrent_jobs_at_start,
+            "worker_id": get_worker_instance_id(),
+            "heartbeat_at": lease_now,
+            "lease_expires_at": lease_now + JOB_LEASE_TTL_SECONDS,
+        }
+        if isinstance(initial_summary_data, dict):
+            for k, v in initial_summary_data.items():
+                if k in (
+                    "job_created_at",
+                    "extraction_started_at",
+                    "concurrent_jobs_at_start",
+                    "extraction_completed_at",
+                    "worker_id",
+                    "heartbeat_at",
+                    "lease_expires_at",
+                ):
+                    continue
+                base_summary[k] = v
+
+        record = {
+            "job_id": job_id,
+            "status": "in_progress",
+            "document_id": document_id,
+            "source_type": norm_source,
+            "source_key": source_key,
+            "owner_user_id": clean_owner,
+            "dry_run": dry_run,
+            "model_key": model_key,
+            "model_id": model_id,
+            "selected_model": selected_model,
+            "extraction_method": extraction_method,
+            "admin_email": admin_email,
+            "progress": {
+                "windows_done": 0,
+                "total_windows": 0,
+                "current_step": initial_step,
+            },
+            "summary": None,
+            "summary_data": dict(base_summary),
+            "session_id": None,
+            "error": None,
+            "error_category": None,
+            "extracted_skills": [],
+            "created_at": time.time(),
+        }
+
         # Persist SQLite first so memory never exposes a job absent from SQLite; propagate errors on failure.
         save_extraction_job(
             job_id=job_id,
@@ -794,18 +1141,13 @@ def create_job_record(
             total_windows=0,
             processed_windows=0,
             current_step=initial_step,
-            summary_data={
-                "source_type": norm_source,
-                "model_key": model_key,
-                "model_id": model_id,
-                "selected_model": selected_model,
-                "extraction_method": extraction_method,
-            },
+            summary_data=base_summary,
             source_type=norm_source,
             owner_user_id=clean_owner,
         )
         _jobs[job_id] = record
         _job_cancel_events[job_id] = threading.Event()
+        _ensure_heartbeat_thread_locked()
         return _snapshot_mem_job(record)
 
 
@@ -833,6 +1175,91 @@ def _is_job_cancelled(job_id: str) -> bool:
                     evt.set()
         return True
     return False
+
+
+def _get_job_halt_reason(job_id: str) -> Optional[str]:
+    """
+    Returns `'cancelled'` if explicitly cancelled, `'terminal'` if transitioned externally
+    (e.g. to `'failed'` by stale-lease reconciliation or ownership transfer to another worker),
+    or `None` if still active and owned. Synchronizes in-memory `_jobs` accordingly.
+    """
+    current_worker_id = get_worker_instance_id()
+    with _jobs_lock:
+        evt = _job_cancel_events.get(job_id)
+        if evt and evt.is_set():
+            return "cancelled"
+        job = _jobs.get(job_id)
+        if job:
+            status_val = job.get("status")
+            if status_val == "cancelled":
+                if evt:
+                    evt.set()
+                return "cancelled"
+            if status_val not in ACTIVE_JOB_STATUSES:
+                return "terminal"
+
+    db_job = get_extraction_job(job_id)
+    if not db_job:
+        return None
+    db_status = db_job.get("status")
+    if db_status not in ACTIVE_JOB_STATUSES:
+        with _jobs_lock:
+            mem_job = _jobs.get(job_id)
+            if mem_job:
+                _sync_mem_job_from_db_locked(mem_job, db_job)
+            elif db_status == "cancelled":
+                evt = _job_cancel_events.get(job_id)
+                if evt:
+                    evt.set()
+        return "cancelled" if db_status == "cancelled" else "terminal"
+
+    # Defensive ownership check: if an active job in SQLite belongs to a different worker,
+    # stop local execution and local lease renewal cleanly without overwriting SQLite.
+    db_summary = db_job.get("summary_data") or {}
+    db_owner_raw = db_summary.get("worker_id")
+    clean_db_owner = db_owner_raw.strip() if isinstance(db_owner_raw, str) and db_owner_raw.strip() else None
+    if clean_db_owner is not None and clean_db_owner != current_worker_id:
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        logger.warning(
+            "Halting local execution for job %s: active ownership in SQLite belongs to '%s', not '%s'.",
+            job_id,
+            clean_db_owner,
+            current_worker_id,
+        )
+        return "terminal"
+
+    return None
+
+
+def _abort_if_job_halted(
+    job_id: str,
+    summary_patch: Optional[Dict[str, Any]],
+    *,
+    cancel_log_msg: str,
+) -> bool:
+    """
+    Checks whether `job_id` has been cancelled or externally transitioned to a terminal state
+    (such as `failed` from stale-lease reconciliation).
+    - If cancelled: persists partial timing telemetry without overwriting status/updated_at.
+    - If externally terminated: aborts execution without overwriting the terminal state.
+    Returns True if halted, False while active.
+    """
+    reason = _get_job_halt_reason(job_id)
+    if reason is None:
+        return False
+    if reason == "cancelled":
+        logger.info("%s", cancel_log_msg)
+        if summary_patch:
+            _persist_job_summary_patch_synced(
+                job_id,
+                summary_patch,
+                allowed_statuses=("cancelled",),
+                touch_updated_at=False,
+            )
+    else:
+        logger.info("Halting extraction job %s because persisted status is no longer active.", job_id)
+    return True
 
 
 def cancel_job_record(
@@ -967,6 +1394,69 @@ def update_job_progress(job_id: str, done: int, total: int, step: str) -> None:
         store_update_job_progress(job_id=job_id, done=done, total=total, step=step)
 
 
+def _persist_job_summary_patch_synced(
+    job_id: str,
+    summary_patch: Dict[str, Any],
+    *,
+    allowed_statuses: Optional[Tuple[str, ...]] = ACTIVE_JOB_STATUSES,
+    total_windows: Optional[int] = None,
+    processed_windows: Optional[int] = None,
+    touch_updated_at: bool = True,
+) -> None:
+    """Atomically merges timing/metadata keys into `_jobs[job_id]['summary_data']` and SQLite."""
+    if not summary_patch:
+        return
+    calling_worker = get_worker_instance_id()
+    with _jobs_lock:
+        mem_job = _jobs.get(job_id)
+        if mem_job is not None:
+            if allowed_statuses is not None and mem_job.get("status") not in allowed_statuses:
+                return
+        updated_db = None
+        try:
+            updated_db = merge_extraction_job_summary(
+                job_id,
+                summary_patch,
+                allowed_statuses=allowed_statuses,
+                total_windows=total_windows,
+                processed_windows=processed_windows,
+                touch_updated_at=touch_updated_at,
+                worker_id=calling_worker,
+            )
+        except Exception as exc:
+            logger.warning("Failed to merge summary patch for job %s: %s", job_id, exc)
+            if mem_job is not None:
+                mem_summary = mem_job.setdefault("summary_data", {})
+                for k, v in summary_patch.items():
+                    if k in ("worker_id", "heartbeat_at", "lease_expires_at"):
+                        continue
+                    if k == "extraction_started_at" and mem_summary.get("extraction_started_at"):
+                        continue
+                    if k == "concurrent_jobs_at_start" and mem_summary.get("concurrent_jobs_at_start") is not None:
+                        continue
+                    mem_summary[k] = v
+                if total_windows is not None and isinstance(mem_job.get("progress"), dict):
+                    mem_job["progress"]["total_windows"] = total_windows
+                if processed_windows is not None and isinstance(mem_job.get("progress"), dict):
+                    mem_job["progress"]["windows_done"] = processed_windows
+            return
+
+        if updated_db is not None and mem_job is not None:
+            _sync_mem_job_from_db_locked(mem_job, updated_db)
+        elif updated_db is None and mem_job is not None:
+            try:
+                db_latest = get_extraction_job(job_id)
+                if db_latest is not None:
+                    db_owner = (db_latest.get("summary_data") or {}).get("worker_id")
+                    clean_db_owner = db_owner.strip() if isinstance(db_owner, str) and db_owner.strip() else None
+                    if clean_db_owner is not None and clean_db_owner != calling_worker and db_latest.get("status") in ACTIVE_JOB_STATUSES:
+                        _jobs.pop(job_id, None)
+                    else:
+                        _sync_mem_job_from_db_locked(mem_job, db_latest)
+            except Exception:
+                pass
+
+
 def complete_job_record(
     job_id: str,
     status: str,
@@ -989,10 +1479,29 @@ def complete_job_record(
     Returns True if transitioned, False if blocked because the job was already cancelled/terminal.
     """
     items_list = extracted_skills if extracted_skills is not None else []
+    completed_at_iso = _utc_now_iso()
     with _jobs_lock:
         mem_job = _jobs.get(job_id)
         if mem_job and mem_job.get("status") not in ACTIVE_JOB_STATUSES:
             return False
+
+        existing_summary: Optional[Dict[str, Any]] = None
+        if mem_job and isinstance(mem_job.get("summary_data"), dict):
+            existing_summary = mem_job.get("summary_data")
+        else:
+            try:
+                db_existing = get_extraction_job(job_id)
+                if db_existing and isinstance(db_existing.get("summary_data"), dict):
+                    existing_summary = db_existing.get("summary_data")
+            except Exception:
+                existing_summary = None
+
+        incoming_summary = summary_data if summary_data is not None else summary.model_dump()
+        merged_summary = _merge_job_summary_preserved(
+            existing_summary,
+            incoming_summary,
+            completed_at=completed_at_iso,
+        )
 
         if persist:
             target_doc_id = document_id if document_id is not None else (mem_job["document_id"] if mem_job else None)
@@ -1008,7 +1517,7 @@ def complete_job_record(
                 items_count=len(items_list),
                 current_step=final_step,
                 extraction_data=items_list,
-                summary_data=summary_data if summary_data is not None else summary.model_dump(),
+                summary_data=merged_summary,
                 error=None,
                 source_type=source_type,
                 owner_user_id=owner_user_id,
@@ -1023,7 +1532,7 @@ def complete_job_record(
         if mem_job:
             mem_job["status"] = status
             mem_job["summary"] = summary.model_dump()
-            mem_job["summary_data"] = dict(summary_data) if summary_data is not None else summary.model_dump()
+            mem_job["summary_data"] = dict(merged_summary)
             if source_type == SOURCE_ACADEMIC:
                 mem_job["approval_status"] = mem_job["summary_data"].get("approval_status") or APPROVAL_PENDING_REVIEW
             mem_job["session_id"] = session_id
@@ -1031,7 +1540,14 @@ def complete_job_record(
                 mem_job["extracted_skills"] = list(extracted_skills)
             mem_job["progress"]["current_step"] = final_step
             mem_job["progress"]["windows_done"] = total_windows or mem_job["progress"]["total_windows"]
-        return True
+    if persist and source_type == SOURCE_ACADEMIC:
+        try:
+            from app.services.academic_eta_service import invalidate_eta_cache
+
+            invalidate_eta_cache()
+        except Exception:
+            pass
+    return True
 
 
 def fail_job_record(
@@ -1061,6 +1577,23 @@ def fail_job_record(
 
         step_text = current_step if current_step is not None else f"Failed: {error_msg}"
 
+        existing_summary: Optional[Dict[str, Any]] = None
+        if mem_job and isinstance(mem_job.get("summary_data"), dict):
+            existing_summary = mem_job.get("summary_data")
+        else:
+            try:
+                db_existing = get_extraction_job(job_id)
+                if db_existing and isinstance(db_existing.get("summary_data"), dict):
+                    existing_summary = db_existing.get("summary_data")
+            except Exception:
+                existing_summary = None
+
+        merged_summary = _merge_job_summary_preserved(
+            existing_summary,
+            summary_data or {},
+            preserve_null_completion=True,
+        )
+
         if persist:
             target_doc_id = document_id if document_id is not None else (mem_job["document_id"] if mem_job else None)
             if target_doc_id is None:
@@ -1074,7 +1607,7 @@ def fail_job_record(
                 failed_windows=failed_windows or [],
                 items_count=items_count,
                 current_step=step_text,
-                summary_data=summary_data or {},
+                summary_data=merged_summary,
                 error=error_msg,
                 source_type=source_type,
                 owner_user_id=owner_user_id,
@@ -1089,6 +1622,7 @@ def fail_job_record(
         if mem_job:
             mem_job["status"] = "failed"
             mem_job["error"] = error_msg
+            mem_job["summary_data"] = dict(merged_summary)
             if error_category:
                 mem_job["error_category"] = error_category
             mem_job["progress"]["current_step"] = step_text
@@ -1107,9 +1641,10 @@ def _fail_and_persist_job(
     processed_windows: int = 0,
     failed_windows: Optional[List[Dict[str, Any]]] = None,
     items_count: int = 0,
+    extra_summary: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Centralized atomic failure handler ensuring safe academic messaging and SQLite persistence."""
-    if _is_job_cancelled(job_id):
+    if _get_job_halt_reason(job_id) is not None:
         return False
     final_msg = (
         get_academic_user_error_message(error_category, fallback=error_msg)
@@ -1118,6 +1653,12 @@ def _fail_and_persist_job(
     )
     cat_val = error_category.value if error_category else None
     step_label = "Analysis failed" if norm_source == SOURCE_ACADEMIC else f"Extraction failed: {final_msg}"
+    fail_summary: Dict[str, Any] = {
+        "source_type": norm_source,
+        **({"error_category": cat_val} if cat_val else {}),
+    }
+    if isinstance(extra_summary, dict):
+        fail_summary.update(extra_summary)
     return fail_job_record(
         job_id,
         final_msg,
@@ -1129,7 +1670,7 @@ def _fail_and_persist_job(
         failed_windows=failed_windows or [],
         items_count=items_count,
         current_step=step_label,
-        summary_data={"source_type": norm_source, **({"error_category": cat_val} if cat_val else {})},
+        summary_data=fail_summary,
         source_type=norm_source,
         owner_user_id=owner_user_id,
     )
@@ -1259,6 +1800,11 @@ def _sleep_or_cancel(
     return bool(cancel_check and cancel_check())
 
 
+def _record_telemetry_delta(telemetry: Optional[Dict[str, Any]], key: str, delta: float | int) -> None:
+    if telemetry is not None:
+        telemetry[key] = telemetry.get(key, 0) + delta
+
+
 def call_gemini_window(
     client: genai.Client,
     window_prompt: str,
@@ -1267,6 +1813,7 @@ def call_gemini_window(
     max_retries: int = 3,
     cancel_check: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
+    telemetry: Optional[Dict[str, Any]] = None,
 ) -> Optional[WindowExtractionLLMResponse]:
     """
     Calls Gemini API with structured JSON output and exponential backoff.
@@ -1290,11 +1837,19 @@ def call_gemini_window(
             raise ExtractionCancelledError("Gemini extraction cancelled before provider attempt.")
 
         try:
-            response = client.models.generate_content(
-                model=model_id,
-                contents=window_prompt,
-                config=config,
-            )
+            provider_t0 = time.perf_counter()
+            try:
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=window_prompt,
+                    config=config,
+                )
+            finally:
+                _record_telemetry_delta(
+                    telemetry,
+                    "llm_provider_duration_seconds",
+                    time.perf_counter() - provider_t0,
+                )
 
             if cancel_check and cancel_check():
                 raise ExtractionCancelledError("Gemini extraction cancelled while provider request was running.")
@@ -1320,7 +1875,15 @@ def call_gemini_window(
                             message=USER_FACING_ERROR_MESSAGES[ErrorCategory.INVALID_RESPONSE],
                             technical_details=f"Unrecoverable malformed JSON response from Gemini model {model_id}: {str(parse_err)}",
                         ) from parse_err
-                    if _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check):
+                    _record_telemetry_delta(telemetry, "retry_count", 1)
+                    sleep_t0 = time.perf_counter()
+                    interrupted = _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check)
+                    _record_telemetry_delta(
+                        telemetry,
+                        "retry_delay_seconds",
+                        time.perf_counter() - sleep_t0,
+                    )
+                    if interrupted:
                         raise ExtractionCancelledError("Gemini extraction cancelled during parse-error backoff.")
                     backoff_seconds *= 2.0
                     continue
@@ -1333,7 +1896,15 @@ def call_gemini_window(
                     message=USER_FACING_ERROR_MESSAGES[ErrorCategory.INVALID_RESPONSE],
                     technical_details=f"Empty response received from Gemini model {model_id} after {max_retries} retries.",
                 )
-            if _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check):
+            _record_telemetry_delta(telemetry, "retry_count", 1)
+            sleep_t0 = time.perf_counter()
+            interrupted = _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check)
+            _record_telemetry_delta(
+                telemetry,
+                "retry_delay_seconds",
+                time.perf_counter() - sleep_t0,
+            )
+            if interrupted:
                 raise ExtractionCancelledError("Gemini extraction cancelled during empty-response backoff.")
             backoff_seconds *= 2.0
 
@@ -1377,7 +1948,15 @@ def call_gemini_window(
                 ) from e
 
             sleep_time = min(classified.retry_after, 30.0) if classified.retry_after and classified.retry_after > 0 else backoff_seconds
-            if _sleep_or_cancel(sleep_time, wait_fn, cancel_check):
+            _record_telemetry_delta(telemetry, "retry_count", 1)
+            sleep_t0 = time.perf_counter()
+            interrupted = _sleep_or_cancel(sleep_time, wait_fn, cancel_check)
+            _record_telemetry_delta(
+                telemetry,
+                "retry_delay_seconds",
+                time.perf_counter() - sleep_t0,
+            )
+            if interrupted:
                 raise ExtractionCancelledError("Gemini extraction cancelled during retry backoff.")
             backoff_seconds *= 2.0
 
@@ -1392,6 +1971,7 @@ def call_groq_window(
     max_retries: int = 3,
     cancel_check: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
+    telemetry: Optional[Dict[str, Any]] = None,
 ) -> Optional[WindowExtractionLLMResponse]:
     """
     Calls Groq Chat Completions API with structured JSON output and exponential backoff.
@@ -1413,12 +1993,20 @@ def call_groq_window(
             raise ExtractionCancelledError("Groq extraction cancelled before provider attempt.")
 
         try:
-            response = client.chat.completions.create(
-                model=model_id,
-                messages=messages,
-                response_format={"type": "json_object"},
-                temperature=0.0,
-            )
+            provider_t0 = time.perf_counter()
+            try:
+                response = client.chat.completions.create(
+                    model=model_id,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    temperature=0.0,
+                )
+            finally:
+                _record_telemetry_delta(
+                    telemetry,
+                    "llm_provider_duration_seconds",
+                    time.perf_counter() - provider_t0,
+                )
 
             if cancel_check and cancel_check():
                 raise ExtractionCancelledError("Groq extraction cancelled while provider request was running.")
@@ -1442,7 +2030,15 @@ def call_groq_window(
                             message=USER_FACING_ERROR_MESSAGES[ErrorCategory.INVALID_RESPONSE],
                             technical_details=f"Unrecoverable malformed JSON response from Groq model {model_id}: {str(parse_err)}",
                         ) from parse_err
-                    if _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check):
+                    _record_telemetry_delta(telemetry, "retry_count", 1)
+                    sleep_t0 = time.perf_counter()
+                    interrupted = _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check)
+                    _record_telemetry_delta(
+                        telemetry,
+                        "retry_delay_seconds",
+                        time.perf_counter() - sleep_t0,
+                    )
+                    if interrupted:
                         raise ExtractionCancelledError("Groq extraction cancelled during parse-error backoff.")
                     backoff_seconds *= 2.0
                     continue
@@ -1455,7 +2051,15 @@ def call_groq_window(
                     message=USER_FACING_ERROR_MESSAGES[ErrorCategory.INVALID_RESPONSE],
                     technical_details=f"Empty response received from Groq model {model_id} after {max_retries} retries.",
                 )
-            if _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check):
+            _record_telemetry_delta(telemetry, "retry_count", 1)
+            sleep_t0 = time.perf_counter()
+            interrupted = _sleep_or_cancel(backoff_seconds, wait_fn, cancel_check)
+            _record_telemetry_delta(
+                telemetry,
+                "retry_delay_seconds",
+                time.perf_counter() - sleep_t0,
+            )
+            if interrupted:
                 raise ExtractionCancelledError("Groq extraction cancelled during empty-response backoff.")
             backoff_seconds *= 2.0
 
@@ -1499,7 +2103,15 @@ def call_groq_window(
                 ) from e
 
             sleep_time = min(classified.retry_after, 30.0) if classified.retry_after and classified.retry_after > 0 else backoff_seconds
-            if _sleep_or_cancel(sleep_time, wait_fn, cancel_check):
+            _record_telemetry_delta(telemetry, "retry_count", 1)
+            sleep_t0 = time.perf_counter()
+            interrupted = _sleep_or_cancel(sleep_time, wait_fn, cancel_check)
+            _record_telemetry_delta(
+                telemetry,
+                "retry_delay_seconds",
+                time.perf_counter() - sleep_t0,
+            )
+            if interrupted:
                 raise ExtractionCancelledError("Groq extraction cancelled during retry backoff.")
             backoff_seconds *= 2.0
 
@@ -1515,6 +2127,7 @@ def call_model_window(
     max_retries: int = 3,
     cancel_check: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
+    telemetry: Optional[Dict[str, Any]] = None,
 ) -> Optional[WindowExtractionLLMResponse]:
     """
     Centralized dispatcher routing the window prompt to the appropriate AI provider (Groq or Gemini).
@@ -1529,6 +2142,7 @@ def call_model_window(
             max_retries=max_retries,
             cancel_check=cancel_check,
             wait_fn=wait_fn,
+            telemetry=telemetry,
         )
     return call_gemini_window(
         client=client,
@@ -1538,7 +2152,20 @@ def call_model_window(
         max_retries=max_retries,
         cancel_check=cancel_check,
         wait_fn=wait_fn,
+        telemetry=telemetry,
     )
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Checks whether a function (or wrapped mock side_effect) accepts `kwarg`."""
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) and not hasattr(target, "assert_called") else fn
+    try:
+        sig = inspect.signature(check_fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        return has_varkw or kwarg in sig.parameters
+    except Exception:
+        return False
 
 
 def _invoke_model_window_with_cancel(
@@ -1550,9 +2177,10 @@ def _invoke_model_window_with_cancel(
     model_id: str,
     system_instruction: str,
     max_retries: int = 3,
+    telemetry: Optional[Dict[str, Any]] = None,
 ) -> Optional[WindowExtractionLLMResponse]:
-    """Invokes `call_model_window`, passing cancellation callbacks when supported."""
-    cancel_fn = lambda: _is_job_cancelled(job_id)
+    """Invokes `call_model_window`, passing cancellation/halt and telemetry callbacks when supported."""
+    cancel_fn = lambda: _get_job_halt_reason(job_id) is not None
     wait_fn = lambda sec: _wait_or_cancelled(job_id, sec)
     call_kwargs: Dict[str, Any] = {
         "provider": provider,
@@ -1562,15 +2190,12 @@ def _invoke_model_window_with_cancel(
         "system_instruction": system_instruction,
         "max_retries": max_retries,
     }
-    try:
-        sig = inspect.signature(call_model_window)
-        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if has_varkw or "cancel_check" in sig.parameters:
-            call_kwargs["cancel_check"] = cancel_fn
-        if has_varkw or "wait_fn" in sig.parameters:
-            call_kwargs["wait_fn"] = wait_fn
-    except Exception:
-        pass
+    if _supports_kwarg(call_model_window, "cancel_check"):
+        call_kwargs["cancel_check"] = cancel_fn
+    if _supports_kwarg(call_model_window, "wait_fn"):
+        call_kwargs["wait_fn"] = wait_fn
+    if _supports_kwarg(call_model_window, "telemetry"):
+        call_kwargs["telemetry"] = telemetry
     return call_model_window(**call_kwargs)
 
 
@@ -1588,6 +2213,7 @@ def run_skill_extraction_job(
     source_type: str = SOURCE_INDUSTRY,
     owner_user_id: Optional[str] = None,
     preloaded_pages: Optional[List[Dict[str, Any]]] = None,
+    pipeline_telemetry: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Stage 1/2A Pure Extraction Pipeline (supports Qualification Files, Job Descriptions & Academic Syllabi):
@@ -1599,7 +2225,74 @@ def run_skill_extraction_job(
     - NO DIRECT PERMANENT DATABASE INSERTS (never writes to skills/skill_evidence/job_description_skill_evidence/academic_skill_evidence)
     - Persists job state in source- and owner-isolated SQLite staging store (`source_key`)
     """
-    start_time = time.time()
+    job_perf_start = time.perf_counter()
+    has_upstream_pipeline = (
+        isinstance(pipeline_telemetry, dict)
+        and pipeline_telemetry.get("pipeline_start_perf") is not None
+    )
+    base_perf_start = (
+        float(pipeline_telemetry["pipeline_start_perf"])
+        if has_upstream_pipeline
+        else job_perf_start
+    )
+    execution_started_at = (
+        str(pipeline_telemetry["extraction_started_at"])
+        if isinstance(pipeline_telemetry, dict) and pipeline_telemetry.get("extraction_started_at")
+        else _utc_now_iso()
+    )
+    if not has_upstream_pipeline:
+        _persist_job_summary_patch_synced(
+            job_id,
+            {"extraction_started_at": execution_started_at},
+        )
+    pages: Optional[List[Dict[str, Any]]] = preloaded_pages
+    total_windows: Optional[int] = None
+    windows_processed = 0
+    pdf_started_at: Optional[str] = None
+    pdf_duration_seconds: Optional[float] = None
+    llm_started_at: Optional[str] = None
+    llm_perf_start: Optional[float] = None
+    throttle_seconds_total = 0.0
+    llm_telemetry: Dict[str, Any] = {
+        "llm_provider_duration_seconds": 0.0,
+        "retry_count": 0,
+        "retry_delay_seconds": 0.0,
+    }
+
+    def _build_timing_summary_patch() -> Dict[str, Any]:
+        patch: Dict[str, Any] = {
+            "extraction_started_at": execution_started_at,
+            "total_pipeline_duration_seconds": round(time.perf_counter() - base_perf_start, 4),
+            "windows_completed": windows_processed,
+            "inter_window_throttle_seconds": round(throttle_seconds_total, 4),
+        }
+        if pages is not None:
+            patch["pages_total"] = len(pages)
+        if total_windows is not None:
+            patch["total_windows"] = total_windows
+            patch["windows_total"] = total_windows
+        if pdf_started_at is not None:
+            patch["pdf_extraction_started_at"] = pdf_started_at
+        if pdf_duration_seconds is not None:
+            patch["pdf_extraction_duration_seconds"] = pdf_duration_seconds
+        if llm_started_at is not None:
+            patch["llm_started_at"] = llm_started_at
+            patch["llm_duration_seconds"] = (
+                round(time.perf_counter() - llm_perf_start, 4)
+                if llm_perf_start is not None
+                else 0.0
+            )
+            patch["llm_provider_duration_seconds"] = round(
+                float(llm_telemetry.get("llm_provider_duration_seconds", 0.0)),
+                4,
+            )
+            patch["retry_count"] = int(llm_telemetry.get("retry_count", 0))
+            patch["retry_delay_seconds"] = round(
+                float(llm_telemetry.get("retry_delay_seconds", 0.0)),
+                4,
+            )
+        return patch
+
     norm_source = normalize_source_type(source_type)
     clean_owner = owner_user_id.strip() if isinstance(owner_user_id, str) and owner_user_id.strip() else None
 
@@ -1611,6 +2304,7 @@ def run_skill_extraction_job(
             owner_user_id=None,
             error_msg="Invalid user authentication context for academic analysis.",
             error_category=ErrorCategory.UNKNOWN_ERROR,
+            extra_summary=_build_timing_summary_patch(),
         )
         return
 
@@ -1628,6 +2322,7 @@ def run_skill_extraction_job(
             owner_user_id=clean_owner,
             error_msg=f"Invalid model configuration: {str(ve)}",
             error_category=ErrorCategory.MODEL_UNAVAILABLE,
+            extra_summary=_build_timing_summary_patch(),
         )
         return
 
@@ -1654,6 +2349,7 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg=USER_FACING_ERROR_MESSAGES[ErrorCategory.MISSING_API_KEY],
                 error_category=ErrorCategory.MISSING_API_KEY,
+                extra_summary=_build_timing_summary_patch(),
             )
             return
         try:
@@ -1668,6 +2364,7 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg=classified.user_message,
                 error_category=classified.category,
+                extra_summary=_build_timing_summary_patch(),
             )
             return
     else:
@@ -1679,6 +2376,7 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg=USER_FACING_ERROR_MESSAGES[ErrorCategory.MISSING_API_KEY],
                 error_category=ErrorCategory.MISSING_API_KEY,
+                extra_summary=_build_timing_summary_patch(),
             )
             return
         try:
@@ -1693,6 +2391,7 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg=classified.user_message,
                 error_category=classified.category,
+                extra_summary=_build_timing_summary_patch(),
             )
             return
 
@@ -1723,8 +2422,11 @@ def run_skill_extraction_job(
 
     # Wrap execution so unexpected background errors fail the job cleanly and release its cancel event
     try:
-        if _is_job_cancelled(job_id):
-            logger.info("Extraction job %s cancelled before startup.", job_id)
+        if _abort_if_job_halted(
+            job_id,
+            _build_timing_summary_patch(),
+            cancel_log_msg=f"Extraction job {job_id} cancelled before startup.",
+        ):
             return
 
         # 1. Fetch document text per page (reuse preloaded pages when provided)
@@ -1738,7 +2440,20 @@ def run_skill_extraction_job(
                     1,
                     ACADEMIC_STAGE_EXTRACTING if norm_source == SOURCE_ACADEMIC else "Extracting document pages with PyMuPDF...",
                 )
-                pages = _load_source_pages(document_id, norm_source, owner_user_id=clean_owner)
+                pdf_started_at = _utc_now_iso()
+                pdf_t0 = time.perf_counter()
+                try:
+                    pages = _load_source_pages(document_id, norm_source, owner_user_id=clean_owner)
+                finally:
+                    pdf_duration_seconds = round(time.perf_counter() - pdf_t0, 4)
+                _persist_job_summary_patch_synced(
+                    job_id,
+                    {
+                        "pdf_extraction_started_at": pdf_started_at,
+                        "pdf_extraction_duration_seconds": pdf_duration_seconds,
+                        "pages_total": len(pages) if pages else 0,
+                    },
+                )
             if not pages:
                 _fail_and_persist_job(
                     job_id=job_id,
@@ -1747,6 +2462,7 @@ def run_skill_extraction_job(
                     owner_user_id=clean_owner,
                     error_msg="No pages or text extracted from document.",
                     error_category=ErrorCategory.UNKNOWN_ERROR,
+                    extra_summary=_build_timing_summary_patch(),
                 )
                 return
         except Exception as e:
@@ -1764,11 +2480,15 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg=safe_pdf_err if norm_source == SOURCE_ACADEMIC else f"Document page extraction failed: {err_detail}",
                 error_category=ErrorCategory.UNKNOWN_ERROR if getattr(e, "status_code", None) != 400 else None,
+                extra_summary=_build_timing_summary_patch(),
             )
             return
 
-        if _is_job_cancelled(job_id):
-            logger.info("Extraction job %s cancelled prior to window analysis.", job_id)
+        if _abort_if_job_halted(
+            job_id,
+            _build_timing_summary_patch(),
+            cancel_log_msg=f"Extraction job {job_id} cancelled prior to window analysis.",
+        ):
             return
 
         # 2. Slice pages into consecutive 2-page windows
@@ -1777,11 +2497,27 @@ def run_skill_extraction_job(
             windows.append(pages[i:i + 2])
 
         total_windows = len(windows)
+        llm_started_at = _utc_now_iso()
+        llm_perf_start = time.perf_counter()
         update_job_progress(
             job_id,
             0,
             total_windows,
             ACADEMIC_STAGE_ANALYZING if norm_source == SOURCE_ACADEMIC else f"Prepared {total_windows} windows for LLM analysis.",
+        )
+        _persist_job_summary_patch_synced(
+            job_id,
+            {
+                "pages_total": len(pages),
+                "total_windows": total_windows,
+                "windows_total": total_windows,
+                "windows_completed": 0,
+                "llm_started_at": llm_started_at,
+                "llm_provider_duration_seconds": 0.0,
+                "retry_count": 0,
+                "retry_delay_seconds": 0.0,
+                "inter_window_throttle_seconds": 0.0,
+            },
         )
 
         # Metrics Counters & Datasets
@@ -1799,11 +2535,14 @@ def run_skill_extraction_job(
 
         # 3. Process Windows Sequentially
         for w_idx, window in enumerate(windows):
-            if _is_job_cancelled(job_id):
-                logger.info("Extraction job %s cancelled before window %d/%d.", job_id, w_idx + 1, total_windows)
+            window_num = w_idx + 1
+            if _abort_if_job_halted(
+                job_id,
+                _build_timing_summary_patch(),
+                cancel_log_msg=f"Extraction job {job_id} cancelled before window {window_num}/{total_windows}.",
+            ):
                 return
 
-            window_num = w_idx + 1
             page_nums = [p["page_number"] for p in window]
             page_nums_str = ", ".join(str(p) for p in page_nums)
             step_desc = (
@@ -1832,9 +2571,14 @@ def run_skill_extraction_job(
                     model_id=model_id,
                     system_instruction=system_instruction,
                     max_retries=3,
+                    telemetry=llm_telemetry,
                 )
             except ExtractionCancelledError:
-                logger.info("Extraction job %s cancelled during window %d/%d.", job_id, window_num, total_windows)
+                _abort_if_job_halted(
+                    job_id,
+                    _build_timing_summary_patch(),
+                    cancel_log_msg=f"Extraction job {job_id} cancelled during window {window_num}/{total_windows}.",
+                )
                 return
             except FatalExtractionError as fe:
                 logger.error(
@@ -1863,11 +2607,15 @@ def run_skill_extraction_job(
                         "category": fe.category.value,
                     }],
                     items_count=len(all_extracted_items),
+                    extra_summary=_build_timing_summary_patch(),
                 )
                 return
             except Exception as unexp:
-                if _is_job_cancelled(job_id):
-                    logger.info("Extraction job %s cancelled during exception handling on window %d/%d.", job_id, window_num, total_windows)
+                if _abort_if_job_halted(
+                    job_id,
+                    _build_timing_summary_patch(),
+                    cancel_log_msg=f"Extraction job {job_id} cancelled during exception handling on window {window_num}/{total_windows}.",
+                ):
                     return
                 classified = classify_llm_exception(unexp, provider)
                 logger.exception(
@@ -1895,11 +2643,15 @@ def run_skill_extraction_job(
                         "category": classified.category.value,
                     }],
                     items_count=len(all_extracted_items),
+                    extra_summary=_build_timing_summary_patch(),
                 )
                 return
 
-            if _is_job_cancelled(job_id):
-                logger.info("Extraction job %s cancelled after window %d/%d.", job_id, window_num, total_windows)
+            if _abort_if_job_halted(
+                job_id,
+                _build_timing_summary_patch(),
+                cancel_log_msg=f"Extraction job {job_id} cancelled after window {window_num}/{total_windows}.",
+            ):
                 return
 
             if llm_resp is None:
@@ -2020,21 +2772,34 @@ def run_skill_extraction_job(
                             )
                         )
 
+            # Persist live window-completion telemetry without exposing extra API fields
+            _persist_job_summary_patch_synced(job_id, _build_timing_summary_patch())
+
             # Interruptible throttle between windows (~6s) to protect API limits
             if window_num < total_windows:
-                if _wait_or_cancelled(job_id, 6.0):
-                    logger.info("Extraction job %s cancelled during inter-window wait after window %d/%d.", job_id, window_num, total_windows)
+                throttle_t0 = time.perf_counter()
+                throttle_interrupted = _wait_or_cancelled(job_id, 6.0)
+                throttle_seconds_total += time.perf_counter() - throttle_t0
+                if throttle_interrupted:
+                    _abort_if_job_halted(
+                        job_id,
+                        _build_timing_summary_patch(),
+                        cancel_log_msg=f"Extraction job {job_id} cancelled during inter-window wait after window {window_num}/{total_windows}.",
+                    )
                     return
 
-        if _is_job_cancelled(job_id):
-            logger.info("Extraction job %s cancelled prior to finalization.", job_id)
+        if _abort_if_job_halted(
+            job_id,
+            _build_timing_summary_patch(),
+            cancel_log_msg=f"Extraction job {job_id} cancelled prior to finalization.",
+        ):
             return
 
         if norm_source == SOURCE_ACADEMIC:
             update_job_progress(job_id, total_windows, total_windows, ACADEMIC_STAGE_PREPARING)
 
         # 4. Finalize Job Status
-        duration_seconds = round(time.time() - start_time, 2)
+        duration_seconds = round(time.perf_counter() - job_perf_start, 2)
         job_status = "completed"
         terminal_error: Optional[str] = None
         if failed_windows:
@@ -2068,8 +2833,11 @@ def run_skill_extraction_job(
         # 5. Initialize or update persistent review session (Qualification Files only; JDs & academic stay in extraction_jobs)
         session_id = None
         if norm_source == SOURCE_INDUSTRY and not dry_run and all_extracted_items:
-            if _is_job_cancelled(job_id):
-                logger.info("Extraction job %s cancelled before review session creation.", job_id)
+            if _abort_if_job_halted(
+                job_id,
+                _build_timing_summary_patch(),
+                cancel_log_msg=f"Extraction job {job_id} cancelled before review session creation.",
+            ):
                 return
             try:
                 from app.services.industry_review_service import IndustryReviewService
@@ -2094,6 +2862,7 @@ def run_skill_extraction_job(
         summary_dump["model_key"] = model_key
         summary_dump["selected_model"] = get_model_display_name(model_key)
         summary_dump["extraction_method"] = extraction_method
+        summary_dump.update(_build_timing_summary_patch())
 
         final_step = (
             ("Analysis failed" if job_status == "failed" else ACADEMIC_STAGE_PREPARING)
@@ -2113,6 +2882,7 @@ def run_skill_extraction_job(
                 processed_windows=windows_processed,
                 failed_windows=failed_windows,
                 items_count=len(all_extracted_items),
+                extra_summary=summary_dump,
             )
         else:
             transitioned = complete_job_record(
@@ -2134,6 +2904,12 @@ def run_skill_extraction_job(
 
         if not transitioned:
             logger.info("Skipped finalizing job %s because it is already cancelled or terminal.", job_id)
+            _persist_job_summary_patch_synced(
+                job_id,
+                _build_timing_summary_patch(),
+                allowed_statuses=("cancelled",),
+                touch_updated_at=False,
+            )
             return
 
         logger.info(
@@ -2154,6 +2930,10 @@ def run_skill_extraction_job(
                 owner_user_id=clean_owner,
                 error_msg="Extraction failed unexpectedly.",
                 error_category=ErrorCategory.UNKNOWN_ERROR,
+                total_windows=total_windows or 0,
+                processed_windows=windows_processed,
+                items_count=0,
+                extra_summary=_build_timing_summary_patch(),
             )
         except Exception:
             logger.exception("Failed to persist terminal failure for job %s after unhandled error.", job_id)
@@ -2184,20 +2964,35 @@ def run_academic_analysis_job(
         KnowledgeIngestionService,
     )
 
+    pipeline_start_perf = time.perf_counter()
+    execution_started_at = _utc_now_iso()
+
     try:
-        if _is_job_cancelled(job_id):
-            logger.info("Academic analysis job %s cancelled prior to PDF extraction.", job_id)
+        if _abort_if_job_halted(
+            job_id,
+            {"total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4)},
+            cancel_log_msg=f"Academic analysis job {job_id} cancelled prior to PDF extraction.",
+        ):
             return
 
+        _persist_job_summary_patch_synced(
+            job_id,
+            {"extraction_started_at": execution_started_at},
+        )
         update_job_progress(job_id, 0, 0, ACADEMIC_STAGE_EXTRACTING)
 
         # Stage 1: Single-pass PDF extraction
+        pdf_started_at = _utc_now_iso()
+        pdf_t0 = time.perf_counter()
+        pdf_duration_seconds: Optional[float] = None
         try:
             pages = AcademicDocumentService().extract_academic_document_pages(
                 document_id=document_id,
                 user_id=owner_user_id,
             )
+            pdf_duration_seconds = round(time.perf_counter() - pdf_t0, 4)
         except HTTPException as pdf_exc:
+            pdf_duration_seconds = round(time.perf_counter() - pdf_t0, 4)
             safe_msg = (
                 pdf_exc.detail
                 if pdf_exc.status_code in (400, 404)
@@ -2210,9 +3005,15 @@ def run_academic_analysis_job(
                 owner_user_id=owner_user_id,
                 error_msg=safe_msg,
                 error_category=None if pdf_exc.status_code == 400 else ErrorCategory.UNKNOWN_ERROR,
+                extra_summary={
+                    "pdf_extraction_started_at": pdf_started_at,
+                    "pdf_extraction_duration_seconds": pdf_duration_seconds,
+                    "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+                },
             )
             return
         except Exception as pdf_unexp:
+            pdf_duration_seconds = round(time.perf_counter() - pdf_t0, 4)
             logger.exception("Unexpected PDF extraction error for academic job %s (doc %d): %s", job_id, document_id, str(pdf_unexp))
             _fail_and_persist_job(
                 job_id=job_id,
@@ -2220,24 +3021,76 @@ def run_academic_analysis_job(
                 norm_source=SOURCE_ACADEMIC,
                 owner_user_id=owner_user_id,
                 error_msg="Unable to read syllabus content from this PDF. Please try again.",
+                extra_summary={
+                    "pdf_extraction_started_at": pdf_started_at,
+                    "pdf_extraction_duration_seconds": pdf_duration_seconds,
+                    "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+                },
             )
             return
 
-        if _is_job_cancelled(job_id):
-            logger.info("Academic analysis job %s cancelled after PDF extraction; skipping chunk ingestion and LLM extraction.", job_id)
+        planned_windows = (len(pages) + 1) // 2 if pages else 0
+        pdf_stage_patch = {
+            "pdf_extraction_started_at": pdf_started_at,
+            "pdf_extraction_duration_seconds": pdf_duration_seconds,
+            "pages_total": len(pages),
+            "total_windows": planned_windows,
+            "windows_total": planned_windows,
+        }
+        _persist_job_summary_patch_synced(job_id, pdf_stage_patch)
+
+        if _abort_if_job_halted(
+            job_id,
+            {
+                **pdf_stage_patch,
+                "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+            },
+            cancel_log_msg=f"Academic analysis job {job_id} cancelled after PDF extraction; skipping chunk ingestion and LLM extraction.",
+        ):
             return
 
         # Stage 2: Chunk + embed + store in public.academic_chunks reusing extracted pages
+        chunk_started_at = _utc_now_iso()
+        chunk_t0 = time.perf_counter()
+        chunk_telemetry: Dict[str, Any] = {}
+        ingestion_svc = KnowledgeIngestionService()
+        ingest_fn = ingestion_svc.ingest_academic_document
+        ingest_kwargs: Dict[str, Any] = {
+            "document_id": document_id,
+            "user_id": owner_user_id,
+            "force": False,
+            "preloaded_pages": pages,
+            "cancel_check": lambda: _get_job_halt_reason(job_id) is not None,
+        }
+        if _supports_kwarg(ingest_fn, "telemetry_out"):
+            ingest_kwargs["telemetry_out"] = chunk_telemetry
+
+        def _collect_chunk_patch() -> Dict[str, Any]:
+            if chunk_telemetry:
+                patch = dict(chunk_telemetry)
+                patch.setdefault("chunk_ingestion_started_at", chunk_started_at)
+                if patch.get("chunk_ingestion_duration_seconds") is None:
+                    patch["chunk_ingestion_duration_seconds"] = round(time.perf_counter() - chunk_t0, 4)
+                return patch
+            return {
+                "chunk_ingestion_started_at": chunk_started_at,
+                "chunk_ingestion_duration_seconds": round(time.perf_counter() - chunk_t0, 4),
+                "embedding_skipped": None,
+                "embedding_duration_seconds": None,
+                "chunk_persistence_duration_seconds": None,
+            }
+
         try:
-            KnowledgeIngestionService().ingest_academic_document(
-                document_id=document_id,
-                user_id=owner_user_id,
-                force=False,
-                preloaded_pages=pages,
-                cancel_check=lambda: _is_job_cancelled(job_id),
-            )
+            ingest_fn(**ingest_kwargs)
         except IngestionCancelledError:
-            logger.info("Academic analysis job %s cancelled during chunk ingestion; skipping LLM extraction.", job_id)
+            _abort_if_job_halted(
+                job_id,
+                {
+                    **_collect_chunk_patch(),
+                    "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+                },
+                cancel_log_msg=f"Academic analysis job {job_id} cancelled during chunk ingestion; skipping LLM extraction.",
+            )
             return
         except Exception as ingest_exc:
             logger.exception(
@@ -2253,24 +3106,43 @@ def run_academic_analysis_job(
                 norm_source=SOURCE_ACADEMIC,
                 owner_user_id=owner_user_id,
                 error_msg="Unable to prepare syllabus content for analysis right now. Please try again.",
+                extra_summary={
+                    **_collect_chunk_patch(),
+                    "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+                },
             )
             return
 
-        if _is_job_cancelled(job_id):
-            logger.info("Academic analysis job %s cancelled after chunk ingestion; LLM extraction will not start.", job_id)
+        chunk_stage_patch = _collect_chunk_patch()
+        _persist_job_summary_patch_synced(job_id, chunk_stage_patch)
+
+        if _abort_if_job_halted(
+            job_id,
+            {
+                **chunk_stage_patch,
+                "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+            },
+            cancel_log_msg=f"Academic analysis job {job_id} cancelled after chunk ingestion; LLM extraction will not start.",
+        ):
             return
 
         # Stage 3: Execute academic skill extraction reusing extracted pages
-        run_skill_extraction_job(
-            job_id=job_id,
-            document_id=document_id,
-            dry_run=False,
-            model_key=model_key,
-            model_id=model_id,
-            source_type=SOURCE_ACADEMIC,
-            owner_user_id=owner_user_id,
-            preloaded_pages=pages,
-        )
+        run_kwargs: Dict[str, Any] = {
+            "job_id": job_id,
+            "document_id": document_id,
+            "dry_run": False,
+            "model_key": model_key,
+            "model_id": model_id,
+            "source_type": SOURCE_ACADEMIC,
+            "owner_user_id": owner_user_id,
+            "preloaded_pages": pages,
+        }
+        if _supports_kwarg(run_skill_extraction_job, "pipeline_telemetry"):
+            run_kwargs["pipeline_telemetry"] = {
+                "pipeline_start_perf": pipeline_start_perf,
+                "extraction_started_at": execution_started_at,
+            }
+        run_skill_extraction_job(**run_kwargs)
     except Exception as exc:
         logger.exception("Unhandled error in academic analysis background job %s: %s", job_id, str(exc))
         try:
@@ -2281,6 +3153,9 @@ def run_academic_analysis_job(
                 owner_user_id=owner_user_id,
                 error_msg="Syllabus analysis encountered an unexpected error. Please try again.",
                 error_category=ErrorCategory.UNKNOWN_ERROR,
+                extra_summary={
+                    "total_pipeline_duration_seconds": round(time.perf_counter() - pipeline_start_perf, 4),
+                },
             )
         except Exception:
             logger.exception("Failed to persist failure for academic analysis job %s.", job_id)

@@ -6,12 +6,124 @@ const API_BASE = import.meta.env.VITE_API_URL || "";
  * Custom error class capturing HTTP status code and response payload.
  */
 export class ApiError extends Error {
-  constructor(message, status, data) {
+  constructor(message, status, data, { isAuthTerminal = false, failedToken = null } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.data = data;
+    this.isAuthTerminal = Boolean(isAuthTerminal);
+    this.failedToken = failedToken;
   }
+}
+
+function isTransientRefreshError(error) {
+  if (!error) {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+  const name = String(error?.name || "");
+  if (name === "AuthRetryableFetchError" || name === "AbortError") {
+    return true;
+  }
+  const status = typeof error?.status === "number" ? error.status : null;
+  if (status === 0 || status === 429 || (status !== null && status >= 500)) {
+    return true;
+  }
+  if (error instanceof TypeError) {
+    return true;
+  }
+  const msg = String(error?.message || "").toLowerCase();
+  const code = String(error?.code || "").toLowerCase();
+  if (code.includes("rate_limit")) {
+    return true;
+  }
+  return /network|failed to fetch|fetch failed|timeout|timed out|too many|rate limit|temporarily|unavailable|econn|enotfound/.test(
+    msg
+  );
+}
+
+let inFlightRefreshPromise = null;
+
+function createAbortError(message = "Request was cancelled.") {
+  const abortErr = new ApiError(message, 0, { aborted: true });
+  abortErr.isAborted = true;
+  return abortErr;
+}
+
+function awaitWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function coordinateSessionRefresh(failedToken, signal) {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  // 1. If Supabase already holds a newer access_token (from autoRefreshToken or another caller), use it directly.
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (!error && data?.session?.access_token && data.session.access_token !== failedToken) {
+      return { outcome: "refreshed", token: data.session.access_token, session: data.session };
+    }
+  } catch {
+    // Proceed to shared refreshSession() attempt
+  }
+
+  if (typeof supabase?.auth?.refreshSession !== "function") {
+    return { outcome: "invalid_session", error: null };
+  }
+
+  if (!inFlightRefreshPromise) {
+    inFlightRefreshPromise = (async () => {
+      try {
+        const { data, error } = await supabase.auth.refreshSession();
+        if (!error && data?.session?.access_token) {
+          try {
+            if (typeof window !== "undefined" && window.localStorage) {
+              localStorage.setItem("supabase_token", data.session.access_token);
+              if (data.session.refresh_token) {
+                localStorage.setItem("supabase_refresh_token", data.session.refresh_token);
+              }
+            }
+          } catch {
+            // Ignore storage write failure
+          }
+          return { outcome: "refreshed", token: data.session.access_token, session: data.session };
+        }
+        if (isTransientRefreshError(error)) {
+          return { outcome: "transient_error", error };
+        }
+        return { outcome: "invalid_session", error };
+      } catch (err) {
+        if (isTransientRefreshError(err)) {
+          return { outcome: "transient_error", error: err };
+        }
+        return { outcome: "invalid_session", error: err };
+      } finally {
+        inFlightRefreshPromise = null;
+      }
+    })();
+  }
+
+  return await awaitWithAbort(inFlightRefreshPromise, signal);
 }
 
 /**
@@ -57,9 +169,8 @@ function resolveApiErrorMessage(status, data, statusText) {
 }
 
 /**
- * Retrieves the active Supabase JWT access token.
- * 1. Queries Supabase client's active session.
- * 2. Falls back to localStorage if available.
+ * Retrieves the active Supabase JWT access token from the authoritative Supabase session.
+ * Falls back to legacy `supabase_token` only when no Supabase session slot exists.
  */
 export async function getAccessToken() {
   try {
@@ -75,14 +186,25 @@ export async function getAccessToken() {
     console.warn("Could not retrieve session from Supabase client:", err);
   }
 
-  return localStorage.getItem("supabase_token") || null;
+  try {
+    if (
+      typeof localStorage !== "undefined" &&
+      !localStorage.getItem("supabase_auth_session")
+    ) {
+      return localStorage.getItem("supabase_token") || null;
+    }
+  } catch {
+    // Ignore storage read error
+  }
+
+  return null;
 }
 
 /**
  * Authenticated Fetch Wrapper
  *
- * Automatically resolves API base URL and injects the active Supabase JWT Bearer token
- * into the Authorization header of outbound HTTP requests.
+ * Automatically resolves API base URL, injects the active Supabase JWT Bearer token,
+ * and coordinates a single-flight session refresh + single retry on HTTP 401.
  *
  * @param {string} endpoint - API path (e.g. '/api/academic/documents' or full URL)
  * @param {RequestInit} [options={}] - Custom fetch options
@@ -91,62 +213,90 @@ export async function getAccessToken() {
 export async function fetchWithAuth(endpoint, options = {}) {
   const { headers = {}, body, ...customConfig } = options;
 
-  // 1. Retrieve active JWT access token
-  const token = await getAccessToken();
-
-  // 2. Prepare headers
-  const requestHeaders = new Headers(headers);
-
-  if (token && !requestHeaders.has("Authorization")) {
-    requestHeaders.set("Authorization", `Bearer ${token}`);
-  }
-
-  // Automatically set Content-Type to application/json for object bodies (unless FormData)
   const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
-  if (body && !isFormData && !requestHeaders.has("Content-Type")) {
-    requestHeaders.set("Content-Type", "application/json");
-  }
-
   const serializedBody =
     body && !isFormData && typeof body === "object"
       ? JSON.stringify(body)
       : body;
-
-  const config = {
-    ...customConfig,
-    headers: requestHeaders,
-    body: serializedBody,
-  };
 
   const url =
     endpoint.startsWith("http://") || endpoint.startsWith("https://")
       ? endpoint
       : `${API_BASE}${endpoint}`;
 
-  // 3. Dispatch request
-  const response = await fetch(url, config);
+  const parseResponseData = async (response) => {
+    const contentType = response.headers.get("content-type");
+    if (contentType && contentType.includes("application/json")) {
+      return await response.json().catch(() => null);
+    }
+    return await response.text().catch(() => null);
+  };
 
-  // 4. Handle 401 Unauthorized
-  if (response.status === 401) {
-    console.warn("API returned 401 Unauthorized. Access token may be expired or invalid.");
+  const dispatchOnce = async (authToken) => {
+    const requestHeaders = new Headers(headers);
+    if (authToken && !requestHeaders.has("Authorization")) {
+      requestHeaders.set("Authorization", `Bearer ${authToken}`);
+    } else if (authToken && requestHeaders.has("Authorization")) {
+      requestHeaders.set("Authorization", `Bearer ${authToken}`);
+    }
+    if (body && !isFormData && !requestHeaders.has("Content-Type")) {
+      requestHeaders.set("Content-Type", "application/json");
+    }
+
+    const response = await fetch(url, {
+      ...customConfig,
+      headers: requestHeaders,
+      body: serializedBody,
+    });
+    const data = await parseResponseData(response);
+    return { response, data };
+  };
+
+  // 1. Retrieve authoritative JWT access token and dispatch
+  const initialToken = await getAccessToken();
+  const { response, data } = await dispatchOnce(initialToken);
+
+  if (response.ok) {
+    return data;
   }
 
-  // 5. Parse response content
-  const contentType = response.headers.get("content-type");
-  let data;
+  // 2. Coordinated single-flight recovery on 401 (never on aborted requests, never infinite retries)
+  if (response.status === 401 && !customConfig.signal?.aborted) {
+    const refreshResult = await coordinateSessionRefresh(initialToken, customConfig.signal);
 
-  if (contentType && contentType.includes("application/json")) {
-    data = await response.json().catch(() => null);
-  } else {
-    data = await response.text().catch(() => null);
+    if (refreshResult.outcome === "refreshed" && refreshResult.token) {
+      const retry = await dispatchOnce(refreshResult.token);
+      if (retry.response.ok) {
+        return retry.data;
+      }
+      const retryMsg = resolveApiErrorMessage(retry.response.status, retry.data, retry.response.statusText);
+      throw new ApiError(retryMsg, retry.response.status, retry.data, {
+        isAuthTerminal: retry.response.status === 401,
+        failedToken: refreshResult.token,
+      });
+    }
+
+    if (refreshResult.outcome === "transient_error") {
+      throw new ApiError(
+        "Unable to verify your session right now due to a temporary server or network issue. Please try again.",
+        503,
+        { transientAuthFailure: true },
+        { isAuthTerminal: false, failedToken: initialToken }
+      );
+    }
+
+    const terminalMsg = resolveApiErrorMessage(401, data, response.statusText);
+    throw new ApiError(terminalMsg, 401, data, {
+      isAuthTerminal: true,
+      failedToken: initialToken,
+    });
   }
 
-  if (!response.ok) {
-    const errorMsg = resolveApiErrorMessage(response.status, data, response.statusText);
-    throw new ApiError(errorMsg, response.status, data);
-  }
-
-  return data;
+  const errorMsg = resolveApiErrorMessage(response.status, data, response.statusText);
+  throw new ApiError(errorMsg, response.status, data, {
+    isAuthTerminal: false,
+    failedToken: initialToken,
+  });
 }
 
 /**
@@ -174,26 +324,26 @@ export const apiClient = {
  * @param {AbortSignal} [options.signal]
  * @returns {Promise<any>}
  */
-export async function uploadAcademicDocument(file, { onProgress, signal } = {}) {
-  const token = await getAccessToken();
-
+function sendAcademicUploadOnce(file, authToken, url, { onProgress, signal } = {}) {
   if (signal?.aborted) {
-    const abortErr = new ApiError("Upload was cancelled.", 0, { aborted: true });
-    abortErr.isAborted = true;
-    throw abortErr;
+    return Promise.reject(createAbortError("Upload was cancelled."));
   }
 
   const formData = new FormData();
   formData.append("file", file);
 
-  const url = `${API_BASE}/api/academic/documents`;
-
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let settled = false;
 
+    const onAbortSignal = () => {
+      if (!settled) {
+        xhr.abort();
+      }
+    };
+
     const cleanup = () => {
-      if (signal && onAbortSignal) {
+      if (signal) {
         signal.removeEventListener("abort", onAbortSignal);
       }
       xhr.upload.onprogress = null;
@@ -202,12 +352,6 @@ export async function uploadAcademicDocument(file, { onProgress, signal } = {}) 
       xhr.onerror = null;
       xhr.ontimeout = null;
       xhr.onabort = null;
-    };
-
-    const onAbortSignal = () => {
-      if (!settled) {
-        xhr.abort();
-      }
     };
 
     if (signal) {
@@ -255,10 +399,6 @@ export async function uploadAcademicDocument(file, { onProgress, signal } = {}) 
       settled = true;
       cleanup();
 
-      if (xhr.status === 401) {
-        console.warn("API returned 401 Unauthorized. Access token may be expired or invalid.");
-      }
-
       const contentType = xhr.getResponseHeader("content-type") || "";
       let data;
 
@@ -278,7 +418,7 @@ export async function uploadAcademicDocument(file, { onProgress, signal } = {}) 
       }
 
       const errorMsg = resolveApiErrorMessage(xhr.status, data, xhr.statusText);
-      reject(new ApiError(errorMsg, xhr.status, data));
+      reject(new ApiError(errorMsg, xhr.status, data, { failedToken: authToken }));
     };
 
     xhr.onerror = () => {
@@ -305,19 +445,59 @@ export async function uploadAcademicDocument(file, { onProgress, signal } = {}) 
       if (settled) return;
       settled = true;
       cleanup();
-      const abortErr = new ApiError("Upload was cancelled.", 0, { aborted: true });
-      abortErr.isAborted = true;
-      reject(abortErr);
+      reject(createAbortError("Upload was cancelled."));
     };
 
     xhr.open("POST", url);
 
-    if (token) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    if (authToken) {
+      xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
     }
 
     xhr.send(formData);
   });
+}
+
+export async function uploadAcademicDocument(file, { onProgress, signal } = {}) {
+  const initialToken = await getAccessToken();
+  const url = `${API_BASE}/api/academic/documents`;
+
+  try {
+    return await sendAcademicUploadOnce(file, initialToken, url, { onProgress, signal });
+  } catch (err) {
+    if (err?.isAborted || signal?.aborted || err?.status !== 401) {
+      throw err;
+    }
+
+    const refreshResult = await coordinateSessionRefresh(initialToken, signal);
+    if (refreshResult.outcome === "refreshed" && refreshResult.token) {
+      try {
+        return await sendAcademicUploadOnce(file, refreshResult.token, url, { onProgress, signal });
+      } catch (retryErr) {
+        if (retryErr instanceof ApiError && retryErr.status === 401) {
+          retryErr.isAuthTerminal = true;
+          retryErr.failedToken = refreshResult.token;
+        }
+        throw retryErr;
+      }
+    }
+
+    if (refreshResult.outcome === "transient_error") {
+      throw new ApiError(
+        "Unable to verify your session right now due to a temporary server or network issue. Please try again.",
+        503,
+        { transientAuthFailure: true },
+        { isAuthTerminal: false, failedToken: initialToken }
+      );
+    }
+
+    throw new ApiError(
+      err.message || resolveApiErrorMessage(401, err.data),
+      401,
+      err.data,
+      { isAuthTerminal: true, failedToken: initialToken }
+    );
+  }
 }
 
 export async function listAcademicDocuments({ limit = 5, offset = 0 } = {}, options = {}) {

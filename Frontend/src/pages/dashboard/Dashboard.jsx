@@ -46,7 +46,7 @@ function formatUploadedDate(isoString) {
 }
 
 export default function Dashboard({ isLoading = false }) {
-  const { user, signOut } = useAuth();
+  const { user, clearLocalSession, signOut } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -77,18 +77,26 @@ export default function Dashboard({ isLoading = false }) {
 
   const handleAuthFailure = useCallback(
     async (err) => {
-      if (err?.status === 401) {
+      if (err?.isAborted) return false;
+      if (err?.status === 401 && err?.isAuthTerminal !== false) {
+        let didClear = true;
         try {
-          await signOut();
+          if (typeof clearLocalSession === "function") {
+            didClear = await clearLocalSession({ failedToken: err?.failedToken || null });
+          } else {
+            await signOut();
+          }
         } catch {
-          // Ignore signOut cleanup errors on expired session
+          // Ignore local cleanup errors on expired session
         }
-        navigate("/signin", { replace: true });
-        return true;
+        if (didClear) {
+          navigate("/signin", { replace: true });
+          return true;
+        }
       }
       return false;
     },
-    [navigate, signOut]
+    [clearLocalSession, navigate, signOut]
   );
 
   const fetchDocuments = useCallback(
@@ -208,7 +216,7 @@ export default function Dashboard({ isLoading = false }) {
         doc?.analysis_complete === true
     );
 
-  const handleOpenAnalytics = (doc) => {
+  const handleOpenAnalytics = useCallback((doc) => {
     if (!doc?.document_id || deletingId === doc.document_id) return;
     if (!isDocumentAnalysisComplete(doc)) return;
     navigate(`/dashboard/analytics?documentId=${encodeURIComponent(doc.document_id)}`, {
@@ -217,7 +225,25 @@ export default function Dashboard({ isLoading = false }) {
         documentName: doc.document_name,
       },
     });
-  };
+  }, [deletingId, navigate]);
+
+  const handleCloseAnalysisModal = useCallback(() => {
+    setAnalysisTargetDoc(null);
+  }, []);
+
+  const handleAnalysisApproved = useCallback(async (approvedDoc) => {
+    if (approvedDoc?.document_id) {
+      setAnalysisTargetDoc((prev) =>
+        prev?.document_id === approvedDoc.document_id ? approvedDoc : prev
+      );
+    }
+    await fetchDocuments(offset);
+    notificationIdRef.current += 1;
+    setTopNotification({
+      id: notificationIdRef.current,
+      message: "Syllabus skills approved and saved",
+    });
+  }, [fetchDocuments, offset]);
 
   if (isLoading) {
     return <DashboardSkeleton theme="syllometry" shimmer={true} />;
@@ -535,21 +561,9 @@ export default function Dashboard({ isLoading = false }) {
       <AcademicAnalysisModal
         isOpen={Boolean(analysisTargetDoc)}
         document={analysisTargetDoc}
-        onClose={() => setAnalysisTargetDoc(null)}
-        onApproved={async (approvedDoc) => {
-          if (approvedDoc?.document_id) {
-            setAnalysisTargetDoc((prev) =>
-              prev?.document_id === approvedDoc.document_id ? approvedDoc : prev
-            );
-          }
-          await fetchDocuments(offset);
-          notificationIdRef.current += 1;
-          setTopNotification({
-            id: notificationIdRef.current,
-            message: "Syllabus skills approved and saved",
-          });
-        }}
-        onOpenAnalytics={(doc) => handleOpenAnalytics(doc)}
+        onClose={handleCloseAnalysisModal}
+        onApproved={handleAnalysisApproved}
+        onOpenAnalytics={handleOpenAnalytics}
         onAuthFailure={handleAuthFailure}
       />
 

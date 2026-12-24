@@ -1,5 +1,7 @@
 import logging
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
@@ -185,181 +187,218 @@ class KnowledgeIngestionService:
         rpc_fn: Callable[[Any, List[Dict[str, Any]]], Any],
         preloaded_pages: Optional[List[Dict[str, Any]]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        telemetry_out: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
+        def _record_telemetry(**fields: Any) -> None:
+            if telemetry_out is not None:
+                telemetry_out.update(fields)
+
+        _record_telemetry(
+            chunk_ingestion_started_at=datetime.now(timezone.utc).isoformat(),
+            chunk_ingestion_duration_seconds=None,
+            chunks_generated=None,
+            embedding_skipped=None,
+            embedding_duration_seconds=None,
+            chunk_persistence_duration_seconds=None,
+        )
+        ingest_t0 = time.perf_counter()
+
         lock = _get_source_lock(target_table, source_type, source_id)
-        with lock:
-            if cancel_check and cancel_check():
-                raise IngestionCancelledError(f"Ingestion cancelled before start for {source_type}:{source_id}.")
+        try:
+            with lock:
+                if cancel_check and cancel_check():
+                    raise IngestionCancelledError(f"Ingestion cancelled before start for {source_type}:{source_id}.")
 
-            admin_client = self._get_admin_client()
+                admin_client = self._get_admin_client()
 
-            # 1. Source verification + PDF extraction (existing source-specific services)
-            pages = preloaded_pages if preloaded_pages is not None else extract_fn(admin_client)
-            if not pages:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="PDF extraction returned no pages; existing chunks were left untouched.",
+                # 1. Source verification + PDF extraction (existing source-specific services)
+                pages = preloaded_pages if preloaded_pages is not None else extract_fn(admin_client)
+                if not pages:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="PDF extraction returned no pages; existing chunks were left untouched.",
+                    )
+
+                # 2. Deterministic section-aware chunking (D3.2)
+                try:
+                    drafts = chunk_extracted_pages(
+                        pages,
+                        source_type=source_type,
+                        **chunk_kwargs,
+                    )
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Chunking failed for source_type=%s id=%d",
+                        source_type,
+                        source_id,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Document chunking failed; existing chunks were left untouched.",
+                    ) from exc
+
+                if not drafts:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Document produced zero valid chunks; existing chunks were left untouched.",
+                    )
+
+                _record_telemetry(chunks_generated=len(drafts))
+
+                # 3. Unchanged-content check before running ONNX inference
+                existing_meta = self._fetch_existing_chunk_metadata(
+                    admin_client,
+                    table_name=target_table,
+                    filters=metadata_filters,
                 )
 
-            # 2. Deterministic section-aware chunking (D3.2)
-            try:
-                drafts = chunk_extracted_pages(
-                    pages,
-                    source_type=source_type,
-                    **chunk_kwargs,
-                )
-            except HTTPException:
-                raise
-            except Exception as exc:
-                logger.exception(
-                    "Chunking failed for source_type=%s id=%d",
-                    source_type,
-                    source_id,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Document chunking failed; existing chunks were left untouched.",
-                ) from exc
+                if not force and existing_meta and _chunks_match_existing(existing_meta, drafts):
+                    _record_telemetry(
+                        embedding_skipped=True,
+                        embedding_duration_seconds=None,
+                        chunk_persistence_duration_seconds=None,
+                    )
+                    logger.info(
+                        "Skipped unchanged ingestion for source_type=%s id=%d (%d chunks).",
+                        source_type,
+                        source_id,
+                        len(drafts),
+                    )
+                    return IngestionResult(
+                        source_type=source_type,
+                        source_document_id=source_id,
+                        target_table=target_table,
+                        status="skipped_unchanged",
+                        chunks_generated=len(drafts),
+                        chunks_inserted=0,
+                        embedding_skipped=True,
+                        db_replacement_skipped=True,
+                        message=(
+                            f"Skipped ingestion: {len(drafts)} existing chunk(s) in {target_table} "
+                            "are already up to date."
+                        ),
+                    )
 
-            if not drafts:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Document produced zero valid chunks; existing chunks were left untouched.",
-                )
+                # 4. Generate 384-dim embeddings via local ONNX Runtime (D3.3)
+                if cancel_check and cancel_check():
+                    raise IngestionCancelledError(f"Ingestion cancelled before embedding for {source_type}:{source_id}.")
 
-            # 3. Unchanged-content check before running ONNX inference
-            existing_meta = self._fetch_existing_chunk_metadata(
-                admin_client,
-                table_name=target_table,
-                filters=metadata_filters,
-            )
+                _record_telemetry(embedding_skipped=False)
+                emb_t0 = time.perf_counter()
+                try:
+                    embeddings = embed_chunks(drafts)
+                except EmbeddingServiceError as exc:
+                    _record_telemetry(embedding_duration_seconds=round(time.perf_counter() - emb_t0, 3))
+                    logger.exception(
+                        "ONNX embedding service error for source_type=%s id=%d",
+                        source_type,
+                        source_id,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Embedding generation failed; existing chunks were left untouched.",
+                    ) from exc
+                except ValueError as exc:
+                    _record_telemetry(embedding_duration_seconds=round(time.perf_counter() - emb_t0, 3))
+                    logger.exception(
+                        "Embedding input validation error for source_type=%s id=%d",
+                        source_type,
+                        source_id,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Generated chunks failed embedding validation; existing chunks were left untouched.",
+                    ) from exc
 
-            if not force and existing_meta and _chunks_match_existing(existing_meta, drafts):
+                _record_telemetry(embedding_duration_seconds=round(time.perf_counter() - emb_t0, 3))
+
+                if len(embeddings) != len(drafts):
+                    logger.error(
+                        "Embedding count mismatch for source_type=%s id=%d: %d != %d",
+                        source_type,
+                        source_id,
+                        len(embeddings),
+                        len(drafts),
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Embedding count mismatch; existing chunks were left untouched.",
+                    )
+
+                # 5. Map drafts + embeddings to exact target table payloads (D3.4B)
+                try:
+                    records = [
+                        record_mapper(draft, vec)
+                        for draft, vec in zip(drafts, embeddings)
+                    ]
+                except ValueError as exc:
+                    logger.exception(
+                        "Payload mapping failed for source_type=%s id=%d",
+                        source_type,
+                        source_id,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Failed to map chunks to database schema; existing chunks were left untouched.",
+                    ) from exc
+
+                # 6. Persist atomically via PostgreSQL transactional replacement RPC
+                if cancel_check and cancel_check():
+                    raise IngestionCancelledError(f"Ingestion cancelled before database replacement for {source_type}:{source_id}.")
+
+                rpc_t0 = time.perf_counter()
+                try:
+                    rpc_res = rpc_fn(admin_client, records)
+                    inserted_count = self._parse_rpc_inserted_count(
+                        getattr(rpc_res, "data", None),
+                        expected_count=len(records),
+                    )
+                except Exception as exc:
+                    _record_telemetry(chunk_persistence_duration_seconds=round(time.perf_counter() - rpc_t0, 3))
+                    logger.exception(
+                        "Transactional replacement RPC failed for %s source_type=%s id=%d",
+                        target_table,
+                        source_type,
+                        source_id,
+                    )
+                    if _is_timeout_error(exc):
+                        raise HTTPException(
+                            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                            detail="Database request timed out during vector ingestion; existing chunks were preserved.",
+                        ) from exc
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Failed to persist vector chunks to the database; existing chunks were preserved.",
+                    ) from exc
+
+                _record_telemetry(chunk_persistence_duration_seconds=round(time.perf_counter() - rpc_t0, 3))
+
                 logger.info(
-                    "Skipped unchanged ingestion for source_type=%s id=%d (%d chunks).",
+                    "Completed ingestion for source_type=%s id=%d -> %s (%d chunks inserted, force=%s).",
                     source_type,
                     source_id,
-                    len(drafts),
+                    target_table,
+                    inserted_count,
+                    force,
                 )
                 return IngestionResult(
                     source_type=source_type,
                     source_document_id=source_id,
                     target_table=target_table,
-                    status="skipped_unchanged",
+                    status="completed",
                     chunks_generated=len(drafts),
-                    chunks_inserted=0,
-                    embedding_skipped=True,
-                    db_replacement_skipped=True,
+                    chunks_inserted=inserted_count,
+                    embedding_skipped=False,
+                    db_replacement_skipped=False,
                     message=(
-                        f"Skipped ingestion: {len(drafts)} existing chunk(s) in {target_table} "
-                        "are already up to date."
+                        f"Successfully ingested {inserted_count} chunk(s) into {target_table}."
                     ),
                 )
-
-            # 4. Generate 384-dim embeddings via local ONNX Runtime (D3.3)
-            if cancel_check and cancel_check():
-                raise IngestionCancelledError(f"Ingestion cancelled before embedding for {source_type}:{source_id}.")
-
-            try:
-                embeddings = embed_chunks(drafts)
-            except EmbeddingServiceError as exc:
-                logger.exception(
-                    "ONNX embedding service error for source_type=%s id=%d",
-                    source_type,
-                    source_id,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Embedding generation failed; existing chunks were left untouched.",
-                ) from exc
-            except ValueError as exc:
-                logger.exception(
-                    "Embedding input validation error for source_type=%s id=%d",
-                    source_type,
-                    source_id,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Generated chunks failed embedding validation; existing chunks were left untouched.",
-                ) from exc
-
-            if len(embeddings) != len(drafts):
-                logger.error(
-                    "Embedding count mismatch for source_type=%s id=%d: %d != %d",
-                    source_type,
-                    source_id,
-                    len(embeddings),
-                    len(drafts),
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Embedding count mismatch; existing chunks were left untouched.",
-                )
-
-            # 5. Map drafts + embeddings to exact target table payloads (D3.4B)
-            try:
-                records = [
-                    record_mapper(draft, vec)
-                    for draft, vec in zip(drafts, embeddings)
-                ]
-            except ValueError as exc:
-                logger.exception(
-                    "Payload mapping failed for source_type=%s id=%d",
-                    source_type,
-                    source_id,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Failed to map chunks to database schema; existing chunks were left untouched.",
-                ) from exc
-
-            # 6. Persist atomically via PostgreSQL transactional replacement RPC
-            if cancel_check and cancel_check():
-                raise IngestionCancelledError(f"Ingestion cancelled before database replacement for {source_type}:{source_id}.")
-
-            try:
-                rpc_res = rpc_fn(admin_client, records)
-                inserted_count = self._parse_rpc_inserted_count(
-                    getattr(rpc_res, "data", None),
-                    expected_count=len(records),
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Transactional replacement RPC failed for %s source_type=%s id=%d",
-                    target_table,
-                    source_type,
-                    source_id,
-                )
-                if _is_timeout_error(exc):
-                    raise HTTPException(
-                        status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                        detail="Database request timed out during vector ingestion; existing chunks were preserved.",
-                    ) from exc
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Failed to persist vector chunks to the database; existing chunks were preserved.",
-                ) from exc
-
-            logger.info(
-                "Completed ingestion for source_type=%s id=%d -> %s (%d chunks inserted, force=%s).",
-                source_type,
-                source_id,
-                target_table,
-                inserted_count,
-                force,
-            )
-            return IngestionResult(
-                source_type=source_type,
-                source_document_id=source_id,
-                target_table=target_table,
-                status="completed",
-                chunks_generated=len(drafts),
-                chunks_inserted=inserted_count,
-                embedding_skipped=False,
-                db_replacement_skipped=False,
-                message=(
-                    f"Successfully ingested {inserted_count} chunk(s) into {target_table}."
-                ),
+        finally:
+            _record_telemetry(
+                chunk_ingestion_duration_seconds=round(time.perf_counter() - ingest_t0, 3)
             )
 
     def ingest_qualification_file(
@@ -469,6 +508,7 @@ class KnowledgeIngestionService:
         force: bool = False,
         preloaded_pages: Optional[List[Dict[str, Any]]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        telemetry_out: Optional[Dict[str, Any]] = None,
     ) -> IngestionResult:
         """Ingests an authenticated user's academic syllabus into `public.academic_chunks`."""
         valid_id = self._validate_positive_id(document_id, "document_id")
@@ -495,6 +535,7 @@ class KnowledgeIngestionService:
             extract_fn=_extract_academic,
             preloaded_pages=preloaded_pages,
             cancel_check=cancel_check,
+            telemetry_out=telemetry_out,
             chunk_kwargs={"academic_document_id": valid_id, "user_id": owner_id},
             metadata_filters={"academic_document_id": valid_id, "user_id": owner_id},
             record_mapper=to_academic_chunks_record,

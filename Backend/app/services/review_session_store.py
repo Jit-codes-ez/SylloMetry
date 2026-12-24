@@ -1,8 +1,11 @@
+from datetime import datetime, timezone
 import json
 import logging
 import os
 import sqlite3
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -19,6 +22,26 @@ SOURCE_ACADEMIC = "academic"
 VALID_SOURCE_TYPES = (SOURCE_INDUSTRY, SOURCE_JOB_DESCRIPTION, SOURCE_ACADEMIC)
 ACTIVE_JOB_STATUSES = ("in_progress", "running")
 REVIEWABLE_JOB_STATUSES = ("completed", "completed_with_warnings")
+JOB_LEASE_TTL_SECONDS = 45.0
+JOB_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+_worker_id_lock = threading.Lock()
+_cached_worker_pid: Optional[int] = None
+_cached_worker_id: Optional[str] = None
+
+
+def get_worker_instance_id() -> str:
+    """
+    Returns a process-unique worker identifier, automatically regenerating if
+    `os.getpid()` changes after a process fork.
+    """
+    global _cached_worker_pid, _cached_worker_id
+    current_pid = os.getpid()
+    with _worker_id_lock:
+        if _cached_worker_id is None or _cached_worker_pid != current_pid:
+            _cached_worker_pid = current_pid
+            _cached_worker_id = f"{current_pid}-{uuid.uuid4().hex[:8]}"
+        return _cached_worker_id
 
 APPROVAL_PENDING_REVIEW = "pending_review"
 APPROVAL_REVIEW_IN_PROGRESS = "review_in_progress"
@@ -195,6 +218,8 @@ def init_staging_db() -> None:
             ON review_sessions (source_key);
             """
         )
+    if "reconcile_expired_active_jobs" in globals():
+        reconcile_expired_active_jobs()
     logger.info("Initialized persistent review staging store at %s", _DB_PATH)
 
 
@@ -256,9 +281,14 @@ def save_extraction_job(
         raise ValueError("owner_user_id is required when storing academic extraction jobs.")
 
     source_key = make_source_key(document_id, norm_source)
+    summary_payload = dict(summary_data or {})
+    if status in ACTIVE_JOB_STATUSES:
+        summary_payload.setdefault("worker_id", get_worker_instance_id())
+        summary_payload.setdefault("heartbeat_at", now)
+        summary_payload.setdefault("lease_expires_at", now + JOB_LEASE_TTL_SECONDS)
     failed_json = json.dumps(failed_windows or [])
     extraction_json = json.dumps(extraction_data or [])
-    summary_json = json.dumps(summary_data or {})
+    summary_json = json.dumps(summary_payload)
 
     if status == "cancelled" or require_active:
         conflict_where = " WHERE extraction_jobs.status IN ('in_progress', 'running')"
@@ -499,6 +529,36 @@ def get_latest_jobs_for_documents(
     return latest_by_doc
 
 
+def list_completed_academic_timing_samples(limit: int = 150) -> List[Dict[str, Any]]:
+    """
+    Lightweight read-only query retrieving recent completed academic extraction job
+    metadata and `summary_data` without deserializing `extraction_data`.
+    """
+    clean_limit = max(1, min(int(limit), 500))
+    sql = (
+        "SELECT job_id, document_id, source_type, status, total_windows, "
+        "processed_windows, summary_data, created_at "
+        "FROM extraction_jobs "
+        "WHERE source_type = ? AND status = 'completed' "
+        "ORDER BY created_at DESC "
+        "LIMIT ?"
+    )
+    rows_out: List[Dict[str, Any]] = []
+    with _get_connection() as conn:
+        for row in conn.execute(sql, (SOURCE_ACADEMIC, clean_limit)).fetchall():
+            rows_out.append({
+                "job_id": row["job_id"],
+                "document_id": int(row["document_id"]),
+                "source_type": row["source_type"] or SOURCE_ACADEMIC,
+                "status": row["status"],
+                "total_windows": row["total_windows"],
+                "processed_windows": row["processed_windows"],
+                "summary_data": json.loads(row["summary_data"] or "{}"),
+                "created_at": row["created_at"],
+            })
+    return rows_out
+
+
 def remove_staged_academic_item(
     *,
     job_id: str,
@@ -679,13 +739,264 @@ def update_academic_job_approval_state(
         return (_row_to_job_dict(updated_row) if updated_row else None), "updated"
 
 
+def renew_active_job_leases(
+    job_ids: Sequence[str],
+    *,
+    worker_id: Optional[str] = None,
+    lease_ttl_seconds: float = JOB_LEASE_TTL_SECONDS,
+) -> int:
+    """
+    Renews lease timestamps in `summary_data` for actively executing jobs owned by the
+    requesting worker (or unowned active rows) without modifying `updated_at`, terminal
+    jobs, or another live worker's ownership.
+    """
+    clean_ids = sorted({str(jid).strip() for jid in job_ids if isinstance(jid, str) and jid.strip()})
+    if not clean_ids:
+        return 0
+
+    effective_worker_id = (
+        worker_id.strip()
+        if isinstance(worker_id, str) and worker_id.strip()
+        else get_worker_instance_id()
+    )
+    now = time.time()
+    lease_until = now + max(1.0, float(lease_ttl_seconds))
+    updated_count = 0
+    with _get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for jid in clean_ids:
+            row = conn.execute(
+                "SELECT summary_data FROM extraction_jobs WHERE job_id = ? AND status IN ('in_progress', 'running') LIMIT 1",
+                (jid,),
+            ).fetchone()
+            if not row:
+                continue
+            summary_data = json.loads(row["summary_data"] or "{}")
+            existing_owner = summary_data.get("worker_id")
+            if (
+                isinstance(existing_owner, str)
+                and existing_owner.strip()
+                and existing_owner.strip() != effective_worker_id
+            ):
+                logger.warning(
+                    "Skipped lease renewal for job %s: owned by worker '%s', not '%s'.",
+                    jid,
+                    existing_owner,
+                    effective_worker_id,
+                )
+                continue
+            summary_data["worker_id"] = (
+                existing_owner.strip()
+                if isinstance(existing_owner, str) and existing_owner.strip()
+                else effective_worker_id
+            )
+            summary_data["heartbeat_at"] = now
+            summary_data["lease_expires_at"] = lease_until
+            conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET summary_data = ?
+                WHERE job_id = ? AND status IN ('in_progress', 'running')
+                """,
+                (json.dumps(summary_data), jid),
+            )
+            updated_count += 1
+        conn.commit()
+    return updated_count
+
+
+def reconcile_expired_active_jobs(
+    *,
+    exclude_job_ids: Sequence[str] = (),
+    now: Optional[float] = None,
+    stale_legacy_seconds: float = JOB_LEASE_TTL_SECONDS,
+) -> List[str]:
+    """
+    Transitions active SQLite jobs whose worker lease has expired (e.g. due to process crash
+    or server restart) into `failed`, preserving all recorded timing telemetry and leaving
+    `extraction_completed_at` as None. Live jobs with valid leases and `exclude_job_ids`
+    are left untouched.
+    """
+    check_now = float(now) if now is not None else time.time()
+    excluded = {str(jid).strip() for jid in exclude_job_ids if isinstance(jid, str) and jid.strip()}
+    reconciled_ids: List[str] = []
+
+    with _get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT job_id, source_type, summary_data, updated_at FROM extraction_jobs WHERE status IN ('in_progress', 'running')"
+        ).fetchall()
+
+        for row in rows:
+            jid = str(row["job_id"])
+            if jid in excluded:
+                continue
+
+            summary_data = json.loads(row["summary_data"] or "{}")
+            lease_exp = summary_data.get("lease_expires_at")
+            if isinstance(lease_exp, (int, float)) and not isinstance(lease_exp, bool):
+                is_expired = float(lease_exp) < check_now
+            else:
+                # Fallback for legacy pre-lease rows that lack lease_expires_at
+                is_expired = (float(row["updated_at"]) + float(stale_legacy_seconds)) < check_now
+
+            if not is_expired:
+                continue
+
+            source_type = normalize_source_type(row["source_type"] or SOURCE_INDUSTRY)
+            summary_data["extraction_completed_at"] = None
+            summary_data["stale_reconciled_at"] = datetime.fromtimestamp(check_now, tz=timezone.utc).isoformat()
+            err_msg = (
+                "Syllabus analysis was interrupted before completion. Please try again."
+                if source_type == SOURCE_ACADEMIC
+                else "Extraction job was interrupted because its worker lease expired."
+            )
+            step_label = "Analysis interrupted" if source_type == SOURCE_ACADEMIC else "Extraction interrupted."
+
+            conn.execute(
+                """
+                UPDATE extraction_jobs
+                SET status = 'failed', current_step = ?, error = ?, summary_data = ?, updated_at = ?
+                WHERE job_id = ? AND status IN ('in_progress', 'running')
+                """,
+                (
+                    step_label,
+                    err_msg,
+                    json.dumps(summary_data),
+                    check_now,
+                    jid,
+                ),
+            )
+            reconciled_ids.append(jid)
+
+        conn.commit()
+    return reconciled_ids
+
+
+def get_active_job_ids(*, exclude_job_ids: Sequence[str] = ()) -> set:
+    """
+    Reconciles expired active leases and returns distinct currently live job_ids across
+    all source types.
+    """
+    reconcile_expired_active_jobs(exclude_job_ids=exclude_job_ids)
+    with _get_connection() as conn:
+        rows = conn.execute(
+            "SELECT job_id FROM extraction_jobs WHERE status IN ('in_progress', 'running')"
+        ).fetchall()
+        return {str(row["job_id"]) for row in rows if row["job_id"]}
+
+
+# Reconcile any pre-existing expired leases once store helpers are loaded
+reconcile_expired_active_jobs()
+
+
+def merge_extraction_job_summary(
+    job_id: str,
+    summary_patch: Dict[str, Any],
+    *,
+    allowed_statuses: Sequence[str] = ACTIVE_JOB_STATUSES,
+    total_windows: Optional[int] = None,
+    processed_windows: Optional[int] = None,
+    touch_updated_at: bool = True,
+    worker_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Atomically merges `summary_patch` into `extraction_jobs.summary_data` when the job's
+    current status matches `allowed_statuses`. Enforces worker ownership on active jobs:
+    a caller cannot modify `summary_data` or extend the lease of an active job owned by
+    another worker. Preserves unrelated timing and approval metadata.
+    Returns the updated job dict, or None if not found, status mismatched, or owned by
+    another worker.
+    """
+    clean_statuses = tuple(s for s in allowed_statuses if isinstance(s, str) and s.strip())
+    if not clean_statuses or not summary_patch:
+        return None
+
+    effective_worker_id = (
+        worker_id.strip()
+        if isinstance(worker_id, str) and worker_id.strip()
+        else get_worker_instance_id()
+    )
+    placeholders = ", ".join("?" for _ in clean_statuses)
+    with _get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            f"SELECT * FROM extraction_jobs WHERE job_id = ? AND status IN ({placeholders}) LIMIT 1",
+            (job_id, *clean_statuses),
+        ).fetchone()
+        if not row:
+            conn.rollback()
+            return None
+
+        summary_data = json.loads(row["summary_data"] or "{}")
+        existing_owner_raw = summary_data.get("worker_id")
+        clean_existing_owner = (
+            existing_owner_raw.strip()
+            if isinstance(existing_owner_raw, str) and existing_owner_raw.strip()
+            else None
+        )
+
+        # Enforce ownership on active jobs: never mutate or extend lease for another worker's job.
+        if row["status"] in ACTIVE_JOB_STATUSES:
+            if clean_existing_owner is not None and clean_existing_owner != effective_worker_id:
+                conn.rollback()
+                logger.warning(
+                    "Skipped checkpoint merge/lease extension for active job %s: owned by worker '%s', not '%s'.",
+                    job_id,
+                    clean_existing_owner,
+                    effective_worker_id,
+                )
+                return None
+
+        for k, v in summary_patch.items():
+            # Never allow callers to silently transfer ownership or overwrite lease timestamps via patch
+            if k in ("worker_id", "heartbeat_at", "lease_expires_at"):
+                continue
+            summary_data[k] = v
+
+        # Extend active job leases on successful checkpoints using the same claiming rules as renewal
+        if row["status"] in ACTIVE_JOB_STATUSES:
+            hb_now = time.time()
+            summary_data["worker_id"] = clean_existing_owner if clean_existing_owner is not None else effective_worker_id
+            summary_data["heartbeat_at"] = hb_now
+            summary_data["lease_expires_at"] = hb_now + JOB_LEASE_TTL_SECONDS
+
+        next_total = row["total_windows"] if total_windows is None else int(total_windows)
+        next_done = row["processed_windows"] if processed_windows is None else int(processed_windows)
+        next_updated = time.time() if touch_updated_at else row["updated_at"]
+
+        conn.execute(
+            """
+            UPDATE extraction_jobs
+            SET summary_data = ?, total_windows = ?, processed_windows = ?, updated_at = ?
+            WHERE job_id = ? AND status IN (""" + placeholders + """)
+            """,
+            (
+                json.dumps(summary_data),
+                next_total,
+                next_done,
+                next_updated,
+                job_id,
+                *clean_statuses,
+            ),
+        )
+        updated_row = conn.execute(
+            "SELECT * FROM extraction_jobs WHERE job_id = ? LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        conn.commit()
+        return _row_to_job_dict(updated_row) if updated_row else None
+
+
 def get_running_job_for_source(
     document_id: int,
     source_type: str = SOURCE_INDUSTRY,
     *,
     owner_user_id: Optional[str] = None,
+    exclude_job_ids: Sequence[str] = (),
 ) -> Optional[Dict[str, Any]]:
     """Checks persistent SQLite jobs for an active extraction matching `(source_type, document_id)`."""
+    reconcile_expired_active_jobs(exclude_job_ids=exclude_job_ids)
     norm_source = normalize_source_type(source_type)
     source_key = make_source_key(document_id, norm_source)
 

@@ -23,13 +23,30 @@ logger = logging.getLogger("app.main")
 async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
     logger.info("Starting %s v%s in %s mode", settings.PROJECT_NAME, settings.VERSION, settings.ENVIRONMENT)
+    try:
+        from app.services.review_session_store import reconcile_expired_active_jobs
+
+        reconciled = reconcile_expired_active_jobs()
+        if reconciled:
+            logger.warning("Reconciled %d expired extraction job lease(s) on startup: %s", len(reconciled), reconciled)
+    except Exception as rec_err:
+        logger.warning("Startup lease reconciliation skipped: %s", rec_err)
     if not settings.is_supabase_configured:
         logger.warning(
             "⚠️ Supabase configuration is incomplete or using placeholders. "
             "Update your .env file with valid SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY."
         )
-    yield
-    logger.info("Shutting down %s", settings.PROJECT_NAME)
+    try:
+        yield
+    finally:
+        logger.info("Shutting down %s", settings.PROJECT_NAME)
+        try:
+            from app.services.skill_extraction_service import stop_heartbeat_thread
+
+            if not stop_heartbeat_thread(timeout=5.0):
+                logger.warning("Extraction lease heartbeat thread did not stop before shutdown timeout.")
+        except Exception as hb_stop_err:
+            logger.warning("Error stopping extraction lease heartbeat thread: %s", hb_stop_err)
 
 
 # Initialize FastAPI Application

@@ -12,7 +12,11 @@ import httpx
 from supabase_auth.errors import AuthApiError
 
 from app.core.config import settings
-from app.core.supabase import get_supabase_admin_client, get_supabase_client
+from app.core.supabase import (
+    create_ephemeral_supabase_client,
+    get_supabase_admin_client,
+    get_supabase_client,
+)
 from app.schemas.login import (
     ConfirmPasswordResetRequest,
     ConfirmPasswordResetResponse,
@@ -38,9 +42,16 @@ class LoginService:
     Connects to Supabase Auth and validates profiles in public.users.
     """
 
-    def __init__(self):
-        self.client = get_supabase_client()
-        self.admin_client = get_supabase_admin_client()
+    def __init__(self, client=None, admin_client=None):
+        self._explicit_client = client
+        self.client = client or get_supabase_client()
+        self.admin_client = admin_client or get_supabase_admin_client()
+
+    def _get_auth_client(self):
+        """Returns an isolated per-request stateless auth client unless mocked in tests."""
+        if self._explicit_client is not None:
+            return self._explicit_client
+        return create_ephemeral_supabase_client()
 
     def check_user_exists_in_database(self, email: str) -> bool:
         """Checks if a user record exists in public.users."""
@@ -155,9 +166,10 @@ class LoginService:
                 detail="Incorrect password. Please verify your credentials and try again.",
             )
 
-        # 3. Authenticate against Supabase Auth to obtain Supabase JWT session
+        # 3. Authenticate against Supabase Auth using an isolated stateless auth client
+        auth_client = self._get_auth_client()
         try:
-            sign_in_res = self.client.auth.sign_in_with_password({
+            sign_in_res = auth_client.auth.sign_in_with_password({
                 "email": normalized_email,
                 "password": payload.password,
             })
@@ -174,7 +186,7 @@ class LoginService:
                             user_id,
                             {"password": payload.password}
                         )
-                        sign_in_res = self.client.auth.sign_in_with_password({
+                        sign_in_res = auth_client.auth.sign_in_with_password({
                             "email": normalized_email,
                             "password": payload.password,
                         })
@@ -314,7 +326,7 @@ class LoginService:
 
         try:
             logger.info("Sending login OTP to %s via Supabase Auth", normalized_email)
-            self.client.auth.sign_in_with_otp({
+            self._get_auth_client().auth.sign_in_with_otp({
                 "email": normalized_email,
                 "options": {
                     "should_create_user": False,
@@ -363,8 +375,9 @@ class LoginService:
         normalized_email = payload.email.strip().lower()
         clean_token = payload.token.strip()
 
+        auth_client = self._get_auth_client()
         try:
-            auth_resp = self.client.auth.verify_otp({
+            auth_resp = auth_client.auth.verify_otp({
                 "email": normalized_email,
                 "token": clean_token,
                 "type": "email",
@@ -372,7 +385,7 @@ class LoginService:
         except AuthApiError as e:
             # Fallback to magiclink verification type if configured
             try:
-                auth_resp = self.client.auth.verify_otp({
+                auth_resp = auth_client.auth.verify_otp({
                     "email": normalized_email,
                     "token": clean_token,
                     "type": "magiclink",
@@ -433,7 +446,7 @@ class LoginService:
 
         try:
             logger.info("Sending password reset OTP to %s via Supabase Auth", normalized_email)
-            self.client.auth.sign_in_with_otp({
+            self._get_auth_client().auth.sign_in_with_otp({
                 "email": normalized_email,
                 "options": {
                     "should_create_user": False,
@@ -527,15 +540,16 @@ class LoginService:
                 detail="No SylloMetry account found with this email address.",
             )
 
+        auth_client = self._get_auth_client()
         try:
-            self.client.auth.verify_otp({
+            auth_client.auth.verify_otp({
                 "email": normalized_email,
                 "token": clean_token,
                 "type": "email",
             })
         except AuthApiError:
             try:
-                self.client.auth.verify_otp({
+                auth_client.auth.verify_otp({
                     "email": normalized_email,
                     "token": clean_token,
                     "type": "recovery",
@@ -590,15 +604,16 @@ class LoginService:
 
         # If not a signed reset token, attempt direct OTP verification fallback
         if not verified_payload:
+            auth_client = self._get_auth_client()
             try:
-                self.client.auth.verify_otp({
+                auth_client.auth.verify_otp({
                     "email": normalized_email,
                     "token": clean_token,
                     "type": "email",
                 })
             except AuthApiError:
                 try:
-                    self.client.auth.verify_otp({
+                    auth_client.auth.verify_otp({
                         "email": normalized_email,
                         "token": clean_token,
                         "type": "recovery",

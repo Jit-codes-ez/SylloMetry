@@ -8,7 +8,7 @@ import { useAuth } from '@/context/AuthContext';
 
 export default function AuthCallback() {
   const navigate = useNavigate();
-  const { login, signOut, logout } = useAuth();
+  const { login, clearLocalSession } = useAuth();
   // Status: 'processing' | 'success' | 'account_exists' | 'error'
   const [status, setStatus] = useState('processing');
   const [errorMessage, setErrorMessage] = useState('');
@@ -19,18 +19,23 @@ export default function AuthCallback() {
     hasProcessedRef.current = true;
 
     const cleanupRejectedSession = async () => {
-      try {
-        await supabase.auth.signOut();
-      } catch {}
-      if (typeof signOut === 'function') {
-        try { await signOut(); } catch {}
-      }
-      if (typeof logout === 'function') {
-        try { await logout(); } catch {}
+      if (typeof clearLocalSession === 'function') {
+        try {
+          await clearLocalSession();
+        } catch {
+          // Ignore local cleanup error during callback rejection
+        }
+      } else {
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch {
+          // Ignore local cleanup error during callback rejection
+        }
       }
       localStorage.removeItem('supabase_token');
       localStorage.removeItem('supabase_refresh_token');
       localStorage.removeItem('syllo_user');
+      localStorage.removeItem('supabase_auth_session');
       sessionStorage.removeItem('oauth_mode');
       localStorage.removeItem('oauth_mode');
     };
@@ -246,7 +251,7 @@ export default function AuthCallback() {
     }
 
     processOAuthCallback();
-  }, [navigate, login, signOut, logout]);
+  }, [navigate, login, clearLocalSession]);
 
   return (
     <div className="min-h-screen bg-[#FFFBF1] text-[#850E35] flex items-center justify-center p-4 pt-20">

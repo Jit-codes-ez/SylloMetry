@@ -237,6 +237,18 @@ async def analyze_academic_document(
                     detail="An analysis job is already in progress for this syllabus document.",
                 )
 
+            doc_page_count = getattr(doc_resp.document, "page_count", None)
+            planned_windows = (
+                (doc_page_count + 1) // 2
+                if isinstance(doc_page_count, int) and doc_page_count > 0
+                else None
+            )
+            initial_summary_data = {
+                "pages_total": doc_page_count if isinstance(doc_page_count, int) and doc_page_count > 0 else None,
+                "total_windows": planned_windows,
+                "windows_total": planned_windows,
+            }
+
             job_id = str(uuid.uuid4())
             try:
                 create_job_record(
@@ -249,6 +261,7 @@ async def analyze_academic_document(
                     source_type=SOURCE_ACADEMIC,
                     owner_user_id=current_user.id,
                     initial_step=ACADEMIC_STAGE_EXTRACTING,
+                    initial_summary_data=initial_summary_data,
                 )
             except Exception as store_exc:
                 logger.exception(
@@ -300,7 +313,7 @@ async def get_academic_analysis_status(
     _validate_academic_doc_id(document_id)
 
     def _load_status() -> AcademicAnalysisStatusResponse:
-        academic_service.get_academic_document(
+        doc_resp = academic_service.get_academic_document(
             document_id=document_id,
             user_id=current_user.id,
         )
@@ -319,8 +332,10 @@ async def get_academic_analysis_status(
                 items_count=0,
                 is_partial=False,
                 error=None,
+                estimate=None,
             )
 
+        from app.services.academic_eta_service import estimate_academic_job
         from app.services.skill_extraction_service import get_job_record as _get_job_rec
 
         live_job = _get_job_rec(
@@ -328,7 +343,8 @@ async def get_academic_analysis_status(
             source_type=SOURCE_ACADEMIC,
             owner_user_id=current_user.id,
         )
-        job_status = (live_job or latest_job).get("status") or "in_progress"
+        effective_job = live_job or latest_job
+        job_status = effective_job.get("status") or "in_progress"
         raw_step = (
             (live_job.get("progress") or {}).get("current_step")
             if live_job
@@ -337,11 +353,25 @@ async def get_academic_analysis_status(
         stage = resolve_academic_stage_label(job_status, raw_step)
         items_count = len((live_job or {}).get("extracted_skills") or []) if live_job else int(latest_job.get("items_count") or 0)
         is_partial = job_status == "completed_with_warnings"
-        error_msg = (live_job or latest_job).get("error") if job_status in ("failed", "cancelled") else None
-        summary_data = (live_job or latest_job).get("summary_data") or {}
+        error_msg = effective_job.get("error") if job_status in ("failed", "cancelled") else None
+        summary_data = effective_job.get("summary_data") or {}
         approval_status = summary_data.get("approval_status")
         if approval_status is None and job_status in REVIEWABLE_JOB_STATUSES:
             approval_status = APPROVAL_PENDING_REVIEW
+
+        estimate = None
+        try:
+            estimate = estimate_academic_job(
+                effective_job,
+                document_page_count=getattr(doc_resp.document, "page_count", None),
+            )
+        except Exception as eta_exc:
+            logger.warning(
+                "ETA estimation failed safely for academic document %d job %s: %s",
+                document_id,
+                latest_job["job_id"],
+                eta_exc,
+            )
 
         return AcademicAnalysisStatusResponse(
             success=True,
@@ -354,6 +384,7 @@ async def get_academic_analysis_status(
             error=error_msg,
             approval_status=approval_status,
             is_approved=bool(approval_status == APPROVAL_APPROVED),
+            estimate=estimate,
         )
 
     return await run_in_threadpool(_load_status)

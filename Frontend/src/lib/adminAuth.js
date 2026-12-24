@@ -4,11 +4,45 @@
  * Connects frontend Admin Portal to FastAPI backend (/api/admin)
  */
 
-const API_BASE = import.meta.env.VITE_API_URL || '';
+const API_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL) || '';
 
 export const ADMIN_TOKEN_KEY = 'syllo_admin_token';
 export const ADMIN_REFRESH_TOKEN_KEY = 'syllo_admin_refresh_token';
 export const ADMIN_USER_KEY = 'syllo_admin';
+export const ADMIN_AUTH_ERROR_EVENT = 'syllo:admin-auth-error';
+
+function dispatchAdminAuthError(status, failedToken) {
+  if (typeof window === 'undefined') return;
+  if (status === 401 || status === 403) {
+    window.dispatchEvent(
+      new CustomEvent(ADMIN_AUTH_ERROR_EVENT, {
+        detail: { status, failedToken: failedToken || null },
+      })
+    );
+  }
+}
+
+async function authorizedAdminFetch(url, options = {}, { token = null } = {}) {
+  const accessToken =
+    token ||
+    (typeof localStorage !== 'undefined' ? localStorage.getItem(ADMIN_TOKEN_KEY) : null);
+
+  const requestHeaders = new Headers(options.headers || {});
+  if (accessToken && !requestHeaders.has('Authorization')) {
+    requestHeaders.set('Authorization', `Bearer ${accessToken}`);
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers: requestHeaders,
+  });
+
+  if (response.status === 401 || response.status === 403) {
+    dispatchAdminAuthError(response.status, accessToken);
+  }
+
+  return response;
+}
 
 /**
  * 1. Request an admin email OTP verification code.
@@ -87,12 +121,18 @@ export async function loginAdminWithPassword({ email, password, remember }) {
 }
 
 /**
- * 4. Fetch current admin profile from token.
+ * 4. Fetch current admin verification status from backend independent JWT.
+ * Distinguishes confirmed terminal auth failures (401/403) from transient
+ * server/network outages (503, 5xx, network errors) so admins are never logged out unexpectedly.
  * GET /api/admin/auth/me
  */
-export async function getCurrentAdmin(token) {
-  const accessToken = token || localStorage.getItem(ADMIN_TOKEN_KEY);
-  if (!accessToken) return null;
+export async function fetchCurrentAdminStatus(token) {
+  const accessToken =
+    token ||
+    (typeof localStorage !== 'undefined' ? localStorage.getItem(ADMIN_TOKEN_KEY) : null);
+  if (!accessToken) {
+    return { status: 'missing_token', httpStatus: 0, admin: null };
+  }
 
   try {
     const response = await fetch(`${API_BASE}/api/admin/auth/me`, {
@@ -101,15 +141,53 @@ export async function getCurrentAdmin(token) {
       },
     });
 
-    if (!response.ok) {
-      return null;
+    const data = await response.json().catch(() => ({}));
+
+    if (response.ok && data?.admin && data.admin.email) {
+      return { status: 'ok', httpStatus: response.status, admin: data.admin };
     }
 
-    const data = await response.json().catch(() => ({}));
-    return data.admin || null;
-  } catch {
-    return null;
+    if (response.status === 401) {
+      return {
+        status: 'unauthorized',
+        httpStatus: 401,
+        admin: null,
+        detail: data?.detail || data?.message || null,
+      };
+    }
+
+    if (response.status === 403) {
+      return {
+        status: 'forbidden',
+        httpStatus: 403,
+        admin: null,
+        detail: data?.detail || data?.message || null,
+      };
+    }
+
+    return {
+      status: 'transient_error',
+      httpStatus: response.status,
+      admin: null,
+      detail: data?.detail || data?.message || null,
+    };
+  } catch (err) {
+    return {
+      status: 'transient_error',
+      httpStatus: 0,
+      admin: null,
+      error: err,
+    };
   }
+}
+
+/**
+ * 4B. Fetch current admin profile from token.
+ * GET /api/admin/auth/me
+ */
+export async function getCurrentAdmin(token) {
+  const result = await fetchCurrentAdminStatus(token);
+  return result.status === 'ok' ? result.admin : null;
 }
 
 /**
@@ -141,18 +219,11 @@ export async function logoutAdminApi() {
  * POST /api/admin/documents/upload
  */
 export async function uploadAdminPdf(file) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
   const formData = new FormData();
   formData.append('file', file);
 
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/documents/upload`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/documents/upload`, {
     method: 'POST',
-    headers,
     body: formData,
   });
 
@@ -173,16 +244,8 @@ export async function uploadAdminPdf(file) {
  * GET /api/admin/documents
  */
 export async function getAdminDocuments() {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   try {
-    const response = await fetch(`${API_BASE}/api/admin/documents`, {
-      headers,
-    });
+    const response = await authorizedAdminFetch(`${API_BASE}/api/admin/documents`);
 
     if (!response.ok) {
       return [];
@@ -200,17 +263,11 @@ export async function getAdminDocuments() {
  * POST /api/admin/create
  */
 export async function createAdminAccount({ email, password }) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/create`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/create`, {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({
       email: email.trim().toLowerCase(),
       password,
@@ -234,17 +291,11 @@ export async function createAdminAccount({ email, password }) {
  * POST /api/admin/auth/change-password
  */
 export async function changeAdminPassword({ current_password, new_password }) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/auth/change-password`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/auth/change-password`, {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({
       current_password,
       new_password,
@@ -252,6 +303,13 @@ export async function changeAdminPassword({ current_password, new_password }) {
   });
 
   const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const errorMsg = data.detail || data.message || 'Failed to change administrator password.';
+    const err = new Error(errorMsg);
+    err.status = response.status;
+    throw err;
+  }
 
   return data;
 }
@@ -269,19 +327,12 @@ export const ALLOWED_INDUSTRY_CATEGORIES = [
  * POST /api/admin/industry-files
  */
 export async function uploadIndustryFile(file, category) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
   const formData = new FormData();
   formData.append('file', file);
   formData.append('category', category);
 
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-files`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-files`, {
     method: 'POST',
-    headers,
     body: formData,
   });
 
@@ -302,21 +353,14 @@ export async function uploadIndustryFile(file, category) {
  * POST /api/admin/industry-files/batch
  */
 export async function uploadIndustryFilesBatch(files, category) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
   const formData = new FormData();
   for (const file of files) {
     formData.append('files', file);
   }
   formData.append('category', category);
 
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-files/batch`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-files/batch`, {
     method: 'POST',
-    headers,
     body: formData,
   });
 
@@ -337,12 +381,6 @@ export async function uploadIndustryFilesBatch(files, category) {
  * GET /api/admin/industry-files
  */
 export async function listIndustryFiles({ category = '', limit = null, offset = 0 } = {}) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const params = new URLSearchParams();
   if (category) params.append('category', category);
   if (limit !== null && limit !== undefined) {
@@ -357,9 +395,7 @@ export async function listIndustryFiles({ category = '', limit = null, offset = 
     ? `${API_BASE}/api/admin/industry-files?${queryString}`
     : `${API_BASE}/api/admin/industry-files`;
 
-  const response = await fetch(url, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(url);
 
   const data = await response.json().catch(() => ({}));
 
@@ -378,16 +414,8 @@ export async function listIndustryFiles({ category = '', limit = null, offset = 
  * GET /api/admin/industry-files/download
  */
 export async function getIndustryFileDownloadUrl(storagePath) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const params = new URLSearchParams({ storage_path: storagePath });
-  const response = await fetch(`${API_BASE}/api/admin/industry-files/download?${params.toString()}`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-files/download?${params.toString()}`);
 
   const data = await response.json().catch(() => ({}));
 
@@ -406,16 +434,9 @@ export async function getIndustryFileDownloadUrl(storagePath) {
  * DELETE /api/admin/industry-files
  */
 export async function deleteIndustryFile(storagePath) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const params = new URLSearchParams({ storage_path: storagePath });
-  const response = await fetch(`${API_BASE}/api/admin/industry-files?${params.toString()}`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-files?${params.toString()}`, {
     method: 'DELETE',
-    headers,
   });
 
   const data = await response.json().catch(() => ({}));
@@ -435,15 +456,7 @@ export async function deleteIndustryFile(storagePath) {
  * GET /api/admin/industry-documents/unregistered
  */
 export async function getUnregisteredIndustryFiles() {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-documents/unregistered`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-documents/unregistered`);
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -468,15 +481,9 @@ export async function registerIndustryDocument({
   published_date,
   storage_path,
 }) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = { 'Content-Type': 'application/json' };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-documents`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-documents`, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       document_name: document_name.trim(),
       document_type: document_type.trim(),
@@ -503,15 +510,7 @@ export async function registerIndustryDocument({
  * GET /api/admin/industry-documents
  */
 export async function getRegisteredIndustryDocuments() {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-documents`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-documents`);
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -534,15 +533,9 @@ export async function linkOccupationToDocument(documentId, {
   occupation_name,
   relationship_type,
 }) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = { 'Content-Type': 'application/json' };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/industry-documents/${documentId}/occupations`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/industry-documents/${documentId}/occupations`, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       classification_system: classification_system.trim(),
       classification_code: classification_code.trim(),
@@ -567,23 +560,16 @@ export async function linkOccupationToDocument(documentId, {
  * DELETE /api/admin/industry-documents/{document_id}/occupations/{occupation_id}
  */
 export async function unlinkOccupationFromDocument(documentId, occupationId, relationshipType = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const params = new URLSearchParams();
   if (relationshipType) {
     params.append('relationship_type', relationshipType);
   }
 
   const queryString = params.toString() ? `?${params.toString()}` : '';
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/industry-documents/${documentId}/occupations/${occupationId}${queryString}`,
     {
       method: 'DELETE',
-      headers,
     }
   );
 
@@ -603,18 +589,9 @@ export async function unlinkOccupationFromDocument(documentId, occupationId, rel
  * GET /api/admin/industry-documents/{document_id}/text-preview
  */
 export async function getDocumentTextPreview(documentId, page = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const queryString = page ? `?page=${page}` : '';
-  const response = await fetch(
-    `${API_BASE}/api/admin/industry-documents/${documentId}/text-preview${queryString}`,
-    {
-      headers,
-    }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/industry-documents/${documentId}/text-preview${queryString}`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -633,15 +610,7 @@ export async function getDocumentTextPreview(documentId, page = null) {
  * @returns {Promise<{ success: boolean, models: Array<{ model_key: string, model_id: string, provider?: string, display_name: string, tag: string|null, description: string, is_enabled: boolean }> }>}
  */
 export async function getGeminiModels() {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/gemini-models`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/gemini-models`);
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -664,14 +633,6 @@ export const getExtractionModels = getGeminiModels;
  * @returns {Promise<{ job_id: string, status: string, document_id: number, dry_run: boolean, message: string, selected_model?: string, model_key?: string, extraction_method?: string }>}
  */
 export async function startSkillExtraction(documentId, dryRun = false, modelKey = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const queryParams = new URLSearchParams({ dry_run: Boolean(dryRun) });
   if (modelKey) {
     queryParams.append('model_key', modelKey);
@@ -681,11 +642,13 @@ export async function startSkillExtraction(documentId, dryRun = false, modelKey 
     ? JSON.stringify({ model_key: modelKey, dry_run: Boolean(dryRun) })
     : JSON.stringify({ dry_run: Boolean(dryRun) });
 
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/industry-documents/${documentId}/extract-skills?${queryParams.toString()}`,
     {
       method: 'POST',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body,
     }
   );
@@ -707,15 +670,7 @@ export async function startSkillExtraction(documentId, dryRun = false, modelKey 
  * @returns {Promise<{ job_id: string, status: 'running'|'done'|'failed', progress: Object, summary: Object, error: string }>}
  */
 export async function getExtractionJobStatus(jobId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/extraction-jobs/${jobId}`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/extraction-jobs/${jobId}`);
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -734,17 +689,10 @@ export async function getExtractionJobStatus(jobId) {
  * @returns {Promise<{ success: boolean, message: string, deleted_count: number, document_id: number }>}
  */
 export async function deletePendingEvidence(documentId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/industry-documents/${documentId}/pending-evidence`,
     {
       method: 'DELETE',
-      headers,
     }
   );
 
@@ -766,17 +714,8 @@ export async function deletePendingEvidence(documentId) {
  * GET /api/admin/industry-documents/{document_id}/extraction-preview
  */
 export async function getDocumentExtractionPreview(documentId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
-    `${API_BASE}/api/admin/industry-documents/${documentId}/extraction-preview`,
-    {
-      headers,
-    }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/industry-documents/${documentId}/extraction-preview`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -795,19 +734,13 @@ export async function getDocumentExtractionPreview(documentId) {
  * POST /api/admin/industry-documents/{document_id}/occupations/save-batch
  */
 export async function saveDocumentOccupationsBatch(documentId, occupations) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/industry-documents/${documentId}/occupations/save-batch`,
     {
       method: 'POST',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({ occupations }),
     }
   );
@@ -831,19 +764,13 @@ export async function saveDocumentOccupationsBatch(documentId, occupations) {
  * @returns {Promise<{ success: boolean, message: string, document_id: number, new_skills_created: number, reused_skills_count: number, evidence_inserted: number, duplicates_skipped: number }>}
  */
 export async function saveDocumentSkills(documentId, skills) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/industry-documents/${documentId}/save-skills`,
     {
       method: 'POST',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({ skills }),
     }
   );
@@ -864,17 +791,8 @@ export async function saveDocumentSkills(documentId, skills) {
  * GET /api/admin/industry-documents/{document_id}/extraction-status
  */
 export async function getDocumentExtractionStatus(documentId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
-    `${API_BASE}/api/admin/industry-documents/${documentId}/extraction-status`,
-    {
-      headers,
-    }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/industry-documents/${documentId}/extraction-status`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -895,19 +813,12 @@ export async function getDocumentExtractionStatus(documentId) {
  * POST /api/admin/job-descriptions
  */
 export async function uploadJobDescription(file, confirmDuplicate = false) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
   const formData = new FormData();
   formData.append('file', file);
   formData.append('confirm_duplicate', String(Boolean(confirmDuplicate)));
 
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(`${API_BASE}/api/admin/job-descriptions`, {
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/job-descriptions`, {
     method: 'POST',
-    headers,
     body: formData,
   });
 
@@ -939,12 +850,6 @@ export async function uploadJobDescription(file, confirmDuplicate = false) {
  * GET /api/admin/job-descriptions
  */
 export async function listJobDescriptions({ page = 1, pageSize = 10, search = '' } = {}) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
@@ -954,9 +859,7 @@ export async function listJobDescriptions({ page = 1, pageSize = 10, search = ''
     params.append('search', trimmedSearch);
   }
 
-  const response = await fetch(`${API_BASE}/api/admin/job-descriptions?${params.toString()}`, {
-    headers,
-  });
+  const response = await authorizedAdminFetch(`${API_BASE}/api/admin/job-descriptions?${params.toString()}`);
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -974,15 +877,8 @@ export async function listJobDescriptions({ page = 1, pageSize = 10, search = ''
  * GET /api/admin/job-descriptions/{job_description_id}/download
  */
 export async function getJobDescriptionDownloadUrl(jobDescriptionId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
-    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}/download`,
-    { headers }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}/download`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -1001,17 +897,10 @@ export async function getJobDescriptionDownloadUrl(jobDescriptionId) {
  * DELETE /api/admin/job-descriptions/{job_description_id}
  */
 export async function deleteJobDescription(jobDescriptionId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jobDescriptionId)}`,
     {
       method: 'DELETE',
-      headers,
     }
   );
 
@@ -1031,16 +920,9 @@ export async function deleteJobDescription(jobDescriptionId) {
  * GET /api/admin/job-descriptions/{job_description_id}/text-preview
  */
 export async function getJobDescriptionTextPreview(jdId, page = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const queryString = page ? `?page=${encodeURIComponent(page)}` : '';
-  const response = await fetch(
-    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/text-preview${queryString}`,
-    { headers }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/text-preview${queryString}`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -1059,14 +941,6 @@ export async function getJobDescriptionTextPreview(jdId, page = null) {
  * POST /api/admin/job-descriptions/{job_description_id}/extract-skills
  */
 export async function startJobDescriptionSkillExtraction(jdId, dryRun = false, modelKey = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const queryParams = new URLSearchParams({ dry_run: String(Boolean(dryRun)) });
   if (modelKey) {
     queryParams.append('model_key', modelKey);
@@ -1076,11 +950,13 @@ export async function startJobDescriptionSkillExtraction(jdId, dryRun = false, m
     ? JSON.stringify({ model_key: modelKey, dry_run: Boolean(dryRun) })
     : JSON.stringify({ dry_run: Boolean(dryRun) });
 
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/extract-skills?${queryParams.toString()}`,
     {
       method: 'POST',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body,
     }
   );
@@ -1101,15 +977,8 @@ export async function startJobDescriptionSkillExtraction(jdId, dryRun = false, m
  * GET /api/admin/job-descriptions/{job_description_id}/extraction-status
  */
 export async function getJobDescriptionExtractionStatus(jdId) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
-  const response = await fetch(
-    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/extraction-status`,
-    { headers }
+  const response = await authorizedAdminFetch(
+    `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/extraction-status`
   );
 
   const data = await response.json().catch(() => ({}));
@@ -1132,14 +1001,6 @@ export async function getJobDescriptionExtractionStatus(jdId) {
  * @returns {Promise<{ success: boolean, message: string, job_description_id: number, evidence_inserted: number, reused_skills_count: number, new_skills_created: number, duplicates_skipped: number, excluded_count: number, warnings: Array<string> }>}
  */
 export async function saveJobDescriptionSkills(jdId, skillsOrPayload, jobId = null) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {
-    'Content-Type': 'application/json',
-  };
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   const requestBody = Array.isArray(skillsOrPayload)
     ? { job_id: jobId || null, items: skillsOrPayload }
     : {
@@ -1147,11 +1008,13 @@ export async function saveJobDescriptionSkills(jdId, skillsOrPayload, jobId = nu
         items: Array.isArray(skillsOrPayload?.items) ? skillsOrPayload.items : [],
       };
 
-  const response = await fetch(
+  const response = await authorizedAdminFetch(
     `${API_BASE}/api/admin/job-descriptions/${encodeURIComponent(jdId)}/save-skills`,
     {
       method: 'POST',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify(requestBody),
     }
   );
@@ -1203,15 +1066,9 @@ function buildSafeIngestionError(status, data, fallbackMessage) {
 }
 
 async function runAdminIngestionRequest(url, fallbackMessage) {
-  const accessToken = localStorage.getItem(ADMIN_TOKEN_KEY);
-  const headers = {};
-  if (accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
-  }
-
   let response;
   try {
-    response = await fetch(url, { method: 'POST', headers });
+    response = await authorizedAdminFetch(url, { method: 'POST' });
   } catch {
     const netErr = new Error('Network error while connecting to the server. Please check your connection and try again.');
     netErr.status = 0;

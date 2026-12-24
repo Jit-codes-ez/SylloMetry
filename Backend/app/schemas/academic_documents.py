@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -78,6 +78,15 @@ class AcademicAnalysisStartResponse(BaseModel):
     message: str = "Academic syllabus analysis started."
 
 
+class AcademicAnalysisEstimate(BaseModel):
+    """User-safe extraction duration and remaining-time estimate."""
+    estimated_total_seconds: Optional[float] = Field(default=None, ge=0.0)
+    elapsed_seconds: Optional[float] = Field(default=None, ge=0.0)
+    remaining_seconds: Optional[float] = Field(default=None, ge=0.0)
+    confidence: Literal["low", "medium", "high"]
+    uncertainty_reason: Optional[str] = None
+
+
 class AcademicAnalysisStatusResponse(BaseModel):
     """Safe user-facing status response for an owner-scoped academic syllabus extraction job."""
     success: bool = True
@@ -90,6 +99,7 @@ class AcademicAnalysisStatusResponse(BaseModel):
     error: Optional[str] = None
     approval_status: Optional[str] = None
     is_approved: bool = False
+    estimate: Optional[AcademicAnalysisEstimate] = None
 
 
 class AcademicAnalysisCancelResponse(BaseModel):

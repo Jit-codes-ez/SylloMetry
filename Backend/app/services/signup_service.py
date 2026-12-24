@@ -7,7 +7,11 @@ from supabase import Client
 from supabase_auth.errors import AuthApiError
 
 from app.core.config import settings
-from app.core.supabase import get_supabase_client, get_supabase_admin_client
+from app.core.supabase import (
+    create_ephemeral_supabase_client,
+    get_supabase_admin_client,
+    get_supabase_client,
+)
 from app.schemas.signup import (
     SendOtpResponse,
     VerifyOtpResponse,
@@ -40,6 +44,10 @@ class SignupService:
     @property
     def admin_client(self) -> Optional[Client]:
         return self._admin_client or get_supabase_admin_client()
+
+    def _get_auth_client(self) -> Client:
+        """Returns an isolated per-request stateless auth client unless mocked in tests."""
+        return self._client or create_ephemeral_supabase_client()
 
     def check_user_exists_in_database(self, email: str) -> bool:
         """
@@ -155,7 +163,7 @@ class SignupService:
             if full_name:
                 otp_options["data"] = {"full_name": full_name.strip()}
 
-            self.client.auth.sign_in_with_otp({
+            self._get_auth_client().auth.sign_in_with_otp({
                 "email": normalized_email,
                 "options": otp_options,
             })
@@ -224,11 +232,12 @@ class SignupService:
         normalized_email = email.strip().lower()
         clean_token = token.strip()
 
+        auth_client = self._get_auth_client()
         try:
             logger.info("Verifying OTP code via Supabase Auth.")
             # Primary verification type for sign_in_with_otp is 'email'
             try:
-                auth_resp = self.client.auth.verify_otp({
+                auth_resp = auth_client.auth.verify_otp({
                     "email": normalized_email,
                     "token": clean_token,
                     "type": "email",
@@ -238,7 +247,7 @@ class SignupService:
                 err_msg = (err.message or "").lower()
                 if "invalid" in err_msg or "expired" in err_msg or "not found" in err_msg:
                     try:
-                        auth_resp = self.client.auth.verify_otp({
+                        auth_resp = auth_client.auth.verify_otp({
                             "email": normalized_email,
                             "token": clean_token,
                             "type": "signup",
@@ -359,9 +368,10 @@ class SignupService:
         target_user_id: Optional[str] = None
 
         # 2. Enforce verified email requirement
+        auth_client = self._get_auth_client()
         if token:
             try:
-                user_res = self.client.auth.get_user(jwt=token)
+                user_res = auth_client.auth.get_user(jwt=token)
                 token_user = getattr(user_res, "user", None)
                 if not token_user or str(token_user.email).lower() != normalized_email:
                     raise HTTPException(
@@ -412,7 +422,7 @@ class SignupService:
             # Fallback when no token and no admin client: try direct sign_up
             logger.info("Attempting standard sign_up flow via Supabase client.")
             try:
-                signup_res = self.client.auth.sign_up({
+                signup_res = auth_client.auth.sign_up({
                     "email": normalized_email,
                     "password": payload.password,
                     "options": {
@@ -471,7 +481,7 @@ class SignupService:
         safe_user = None
 
         try:
-            sign_in_res = self.client.auth.sign_in_with_password({
+            sign_in_res = self._get_auth_client().auth.sign_in_with_password({
                 "email": normalized_email,
                 "password": payload.password,
             })
@@ -533,7 +543,7 @@ class SignupService:
         target_callback = redirect_to or f"{settings.FRONTEND_URL.rstrip('/')}/auth/callback"
 
         try:
-            oauth_res = self.client.auth.sign_in_with_oauth({
+            oauth_res = self._get_auth_client().auth.sign_in_with_oauth({
                 "provider": "google",
                 "options": {
                     "redirect_to": target_callback,
@@ -570,7 +580,7 @@ class SignupService:
         now_iso = now.isoformat()
 
         try:
-            user_response = self.client.auth.get_user(access_token)
+            user_response = self._get_auth_client().auth.get_user(access_token)
             user = getattr(user_response, "user", None) or user_response
             if not user or not getattr(user, "email", None):
                 raise HTTPException(

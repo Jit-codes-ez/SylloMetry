@@ -238,6 +238,74 @@ dialog.syllometry-modal::backdrop {
   backdrop-filter: blur(4px);
 }
 
+/* Minimal semantic indeterminate <progress> styling for academic syllabus analysis */
+progress.syllometry-progress {
+  appearance: none;
+  border: 0 solid;
+  display: block;
+  width: 100%;
+  height: 0.4375rem;
+  border-radius: 9999px;
+  background: #FFF5E4;
+  box-shadow: inset 0 1px 2px rgba(133, 14, 53, 0.14);
+  overflow: clip;
+  container-type: inline-size;
+  --progress-bar-radius: 9999px;
+  --progress-bar-fill: #850E35;
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.6s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.syllometry-progress {
+    --progress-bar-indeterminate-animation-duration: 8s;
+  }
+}
+
+progress.syllometry-progress:dir(rtl) {
+  --progress-bar-indeterminate-animation: syllometry-progress-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.syllometry-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    syllometry-progress-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress.syllometry-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.syllometry-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.syllometry-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.3s;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes syllometry-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
 
 
 

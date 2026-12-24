@@ -76,6 +76,24 @@ class Settings(BaseSettings):
         description="Groq API key for GPT-OSS 120B skill extraction",
     )
 
+    # Independent Administrator Authentication Configuration
+    ADMIN_JWT_SECRET: Optional[str] = Field(
+        default=None,
+        description="Dedicated backend-only HS256 secret key for signing independent administrator JWTs",
+    )
+    ADMIN_JWT_EXPIRE_MINUTES: int = Field(
+        default=480,
+        ge=5,
+        le=10080,
+        description="Access token lifetime in minutes for standard administrator sessions",
+    )
+    ADMIN_JWT_REMEMBER_EXPIRE_MINUTES: int = Field(
+        default=1440,
+        ge=5,
+        le=10080,
+        description="Access token lifetime in minutes when Remember Me is selected",
+    )
+
     @property
     def publishable_key(self) -> str:
         """Returns the publishable anon key, respecting alias if provided."""

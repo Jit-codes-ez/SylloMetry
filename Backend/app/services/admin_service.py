@@ -8,7 +8,12 @@ from supabase import Client
 from supabase_auth.errors import AuthApiError
 
 from app.core.config import settings
-from app.core.supabase import get_supabase_admin_client, get_supabase_client
+from app.core.security import create_admin_access_token
+from app.core.supabase import (
+    create_ephemeral_supabase_client,
+    get_supabase_admin_client,
+    get_supabase_client,
+)
 from app.schemas.admin import (
     AdminLoginRequest,
     AdminLoginResponse,
@@ -49,6 +54,10 @@ class AdminService:
     @property
     def admin_client(self) -> Optional[Client]:
         return self._admin_client or get_supabase_admin_client()
+
+    def _get_auth_client(self) -> Client:
+        """Returns an isolated per-request stateless auth client unless mocked in tests."""
+        return self._client or create_ephemeral_supabase_client()
 
     def get_admin_record_by_email(self, email: str) -> Optional[dict]:
         """Queries public.admin table strictly for matching administrator record."""
@@ -109,7 +118,7 @@ class AdminService:
         # 3. Dispatch 6-digit OTP code using Supabase Auth
         try:
             logger.info("Sending admin login OTP to %s via Supabase Auth", normalized_email)
-            self.client.auth.sign_in_with_otp({
+            self._get_auth_client().auth.sign_in_with_otp({
                 "email": normalized_email,
                 "options": {
                     "should_create_user": False,
@@ -165,15 +174,16 @@ class AdminService:
                 detail="No SylloMetry admin account found with this email address.",
             )
 
+        auth_client = self._get_auth_client()
         try:
-            self.client.auth.verify_otp({
+            auth_client.auth.verify_otp({
                 "email": normalized_email,
                 "token": clean_token,
                 "type": "email",
             })
         except AuthApiError:
             try:
-                self.client.auth.verify_otp({
+                auth_client.auth.verify_otp({
                     "email": normalized_email,
                     "token": clean_token,
                     "type": "magiclink",
@@ -202,7 +212,7 @@ class AdminService:
     def login_admin(self, payload: AdminLoginRequest) -> AdminLoginResponse:
         """
         Authenticates administrator with email and password checked against public.admin table.
-        Returns Supabase JWT access token and SafeAdmin profile.
+        Issues an independent backend-signed admin JWT and SafeAdmin profile without touching Supabase Auth.
         """
         if not settings.is_supabase_configured:
             raise HTTPException(
@@ -243,51 +253,12 @@ class AdminService:
                 detail="Incorrect admin password. Please verify your credentials and try again.",
             )
 
-        # 3. Synchronize password with Supabase Auth to obtain a real session
-        sign_in_res = None
-        if self.admin_client:
-            try:
-                users = self.admin_client.auth.admin.list_users()
-                matching = [u for u in users if getattr(u, "email", "").lower() == normalized_email]
-                if matching:
-                    self.admin_client.auth.admin.update_user_by_id(
-                        matching[0].id,
-                        {"password": payload.password}
-                    )
-                else:
-                    self.admin_client.auth.admin.create_user({
-                        "email": normalized_email,
-                        "password": payload.password,
-                        "email_confirm": True,
-                    })
-
-                sign_in_res = self.client.auth.sign_in_with_password({
-                    "email": normalized_email,
-                    "password": payload.password,
-                })
-            except Exception as e:
-                logger.warning("Notice updating Supabase auth user for admin: %s", str(e))
-
-        # Fallback to direct sign in if not updated
-        if not sign_in_res:
-            try:
-                sign_in_res = self.client.auth.sign_in_with_password({
-                    "email": normalized_email,
-                    "password": payload.password,
-                })
-            except Exception as e:
-                logger.error("Failed to sign in admin via Supabase: %s", str(e))
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail="Authentication succeeded but failed to generate admin session token.",
-                )
-
-        session = getattr(sign_in_res, "session", None)
-        if not session or not getattr(session, "access_token", None):
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to generate a valid admin session token.",
-            )
+        # 3. Issue independent backend-signed admin JWT (never modifies auth.users or user sessions)
+        admin_token = create_admin_access_token(
+            admin_id=admin_rec["id"],
+            email=admin_rec["email"],
+            remember=payload.remember,
+        )
 
         safe_admin = SafeAdmin(
             id=admin_rec["id"],
@@ -296,14 +267,14 @@ class AdminService:
             full_name=normalized_email.split("@")[0].title(),
         )
 
-        logger.info("Admin successfully authenticated: %s (ID: %s)", normalized_email, admin_rec["id"])
+        logger.info("Admin successfully authenticated with independent JWT: %s (ID: %s)", normalized_email, admin_rec["id"])
 
         return AdminLoginResponse(
             success=True,
             message="Admin login successful.",
             admin=safe_admin,
-            token=session.access_token,
-            refresh_token=getattr(session, "refresh_token", None),
+            token=admin_token,
+            refresh_token=None,
             token_type="bearer",
         )
 
@@ -417,26 +388,6 @@ class AdminService:
                 detail=f"Database error registering new admin: {str(e)}",
             )
 
-        # 4. Synchronize with Supabase Auth users so the new admin can receive OTP codes and login
-        if self.admin_client:
-            try:
-                users = self.admin_client.auth.admin.list_users()
-                matching = [u for u in users if getattr(u, "email", "").lower() == normalized_email]
-                if matching:
-                    self.admin_client.auth.admin.update_user_by_id(
-                        matching[0].id,
-                        {"password": payload.password, "email_confirm": True}
-                    )
-                else:
-                    self.admin_client.auth.admin.create_user({
-                        "email": normalized_email,
-                        "password": payload.password,
-                        "email_confirm": True,
-                    })
-                logger.info("Supabase auth user synchronized for new admin: %s", normalized_email)
-            except Exception as e:
-                logger.warning("Notice syncing new admin with auth.users: %s", str(e))
-
         new_safe_admin = SafeAdmin(
             id=new_admin_row.get("id", 0),
             email=normalized_email,
@@ -523,21 +474,7 @@ class AdminService:
                 detail=f"Database error updating password: {str(e)}",
             )
 
-        # 5. Synchronize password with Supabase Auth users
-        if self.admin_client:
-            try:
-                users = self.admin_client.auth.admin.list_users()
-                matching = [u for u in users if getattr(u, "email", "").lower() == normalized_email]
-                if matching:
-                    self.admin_client.auth.admin.update_user_by_id(
-                        matching[0].id,
-                        {"password": payload.new_password}
-                    )
-                    logger.info("Supabase auth user password updated for admin: %s", normalized_email)
-            except Exception as e:
-                logger.warning("Notice syncing new password with auth.users: %s", str(e))
-
-        logger.info("Admin password changed successfully for: %s", normalized_email)
+        logger.info("Admin password changed successfully in public.admin for: %s", normalized_email)
 
         return AdminChangePasswordResponse(
             success=True,

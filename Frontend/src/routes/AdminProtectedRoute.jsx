@@ -8,17 +8,11 @@ import { ShieldCheck, Loader2 } from 'lucide-react';
  * Strictly enforces administrator authentication before granting access to /admin/dashboard.
  */
 export function AdminProtectedRoute() {
-  const { admin, token, loading, isAuthenticated } = useAdminAuth();
+  const { loading, isAuthenticated } = useAdminAuth();
   const location = useLocation();
 
-  const hasLocalAuth = Boolean(
-    typeof window !== 'undefined' &&
-    localStorage.getItem('syllo_admin_token') &&
-    localStorage.getItem('syllo_admin')
-  );
-
   // Dark branded fallback loader matching the dark velvet SylloMetry admin aesthetic
-  if (loading || (hasLocalAuth && (!admin || !token))) {
+  if (loading) {
     return (
       <div className="min-h-screen bg-[#160207] text-[#FFF5E4] flex flex-col items-center justify-center p-4">
         <div className="flex flex-col items-center gap-4 text-center animate-in fade-in duration-300">
@@ -35,7 +29,7 @@ export function AdminProtectedRoute() {
   }
 
   // Redirect to admin login if not authenticated
-  if (!isAuthenticated && !hasLocalAuth) {
+  if (!isAuthenticated) {
     return <Navigate to="/admin/login" replace state={{ from: location }} />;
   }
 
